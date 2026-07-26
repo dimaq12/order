@@ -22,6 +22,39 @@ moving arbitrary payload objects inside the native kernel.
 - compact quantile reference state with stored min/max/median/quartiles/MAD;
 - C11 core and CPython `abi3` extension targeting Python 3.9+.
 
+## Is it faster than NumPy?
+
+Honest answer: **it depends on whether your ordering is a one-shot or a
+structure.** Measured on this project's benchmark machine ([full report
+with spreads and methodology](ORDER_ENGINE_RESULTS.md); reproduce with
+`make benchmark-engine`):
+
+**Where MonotonicOrder wins:**
+
+| You want to... | MonotonicOrder | vs NumPy |
+|---|---|---:|
+| Get a **stable** argsort (ties keep input order) | `order.argsort(a)` | **3.5-5x faster** than `np.argsort(kind="stable")`, from 10k elements up |
+| Sort by **several columns** at once | `order.lexargsort(a, b, c)` | **~3-4x faster** than `np.lexsort` |
+| Ask **many** order questions about one dataset (median, top-k, ranges...) | `order.index(data)` once, then O(1)/O(log N) queries | **>1000x faster** than recomputing; pays for itself by the **2nd query** |
+| Find a median/rank **without sorting everything** | `order.select(a, k)`, warmed by `Order.fit` | **~2x faster** than `np.median` |
+| Keep an index fresh while **rows keep arriving** | `index.merged_with(delta)` | **~10x faster** than re-indexing when keys come from Python objects |
+| Sort **objects/records** by a key function | `order.sort(rows, key=...)` | key called exactly once per row, then native speed — no `np` equivalent |
+| Know **which rows** matched (not just values), get equal-key groups, spatial curve order | `index.between/runs`, `morton/hilbert_argsort` | no direct NumPy equivalent |
+
+**Where NumPy wins — use it there:**
+
+| You want to... | Winner | By how much |
+|---|---|---:|
+| One-shot sort of a plain float array | `np.sort` | ~1.2x at 10M, more on small arrays |
+| Repeated **value-only** lookups into one float array | cache `np.sort(a)` + `np.searchsorted` | 13-46x per query cheaper than our index (which pays for row labels you'd not be using) |
+| Argsort where stability **doesn't matter** | `np.argsort` (default quicksort) | faster — we always pay for stability |
+| Sort a handful of short strings | `sorted(a)` | ~2x — CPython's comparator is hard to beat at small N |
+
+Every number above comes from [ORDER_ENGINE_RESULTS.md](ORDER_ENGINE_RESULTS.md),
+including the ones we lose — the benchmark compares cached operators
+against cached competitors, states which build ran, and prints run-to-run
+spreads next to every median.
+
 | Read next | Contents |
 |---|---|
 | [Theory](THEORY.md) | Mathematical contracts, exactness boundaries and proofs |
