@@ -57,6 +57,7 @@ spreads next to every median.
 
 | Read next | Contents |
 |---|---|
+| [Pure-Python walkthrough](pure_python/README.md) | The whole theory in ~400 lines of naive, heavily narrated Python — start here to *understand*, come back for speed |
 | [Theory](THEORY.md) | Mathematical contracts, exactness boundaries and proofs |
 | [Monotonic-key epic](EPIC_MONOTONIC_KEYS.md) | Historical record of the pre-`Order` delivery (superseded) |
 | [Order-engine epic](EPIC_ORDER_ENGINE.md) | Unified runtime, indexing and delivery plan (complete, 1.0.0) |
