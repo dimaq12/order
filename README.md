@@ -134,6 +134,16 @@ function-by-function mapping. `MonotonicOrder.is_sorted`/`.unique`/
 (`.median`, `.rank`, `.quantile`, ...) are unaffected — they have no `Order`
 duplicate and remain first-class API.
 
+The full engine surface, beyond what the examples below show: `Order.argsort`/
+`.lexargsort`/`.sort`/`.apply`/`.select`/`.median`/`.minmax`/`.minimum`/
+`.maximum`/`.bottom_k`/`.top_k`/`.between`/`.index`/`.encode`/`.explain`/
+`.quantile_partition_sort`, string/bytes/spatial method forms (`.strings`,
+`.bytes`, `.morton_argsort`, `.hilbert_argsort`), and on an index:
+`OrderIndex.ordered`/`.select`/`.median`/`.minimum`/`.maximum`/`.top_k`/
+`.bottom_k`/`.between`/`.runs`/`.inverse_permutation`/`.storage_bytes`.
+Codecs: `AutoOrderCodec` (default), `MortonOrderCodec`, `HilbertOrderCodec`,
+or any `OrderCodec` subclass.
+
 ## Use
 
 ```python

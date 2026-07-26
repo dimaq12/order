@@ -71,7 +71,7 @@ asan-python-openmp:
 # only matter if the extension was actually compiled with OpenMP, so this
 # passes MONOTONIC_ORDER_OPENMP=1 explicitly rather than relying on whatever
 # was left over from a previous build.
-benchmark-engine: all
+benchmark-engine:
 	MONOTONIC_ORDER_OPENMP=1 $(PYTHON) setup.py build_ext --inplace --force
 	OMP_NUM_THREADS=3 OMP_PROC_BIND=close OMP_PLACES=cores PYTHONPATH=src $(PYTHON) benchmark_engine.py
 

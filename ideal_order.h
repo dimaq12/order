@@ -22,13 +22,11 @@ typedef MonotonicOrder IdealOrder;
 #define ideal_order_quantile monotonic_order_quantile
 #define ideal_order_rank_array monotonic_order_rank_array
 #define ideal_order_sort monotonic_order_sort
-#define ideal_order_sort_inplace monotonic_order_sort_inplace
 #define ideal_order_is_sorted monotonic_order_is_sorted
 #define ideal_order_unique_sorted monotonic_order_unique_sorted
 #define ideal_order_argsort_u64 monotonic_order_argsort_u64
 #define ideal_order_lexargsort_u64 monotonic_order_lexargsort_u64
 #define ideal_order_argsort_bytes monotonic_order_argsort_bytes
 #define ideal_order_hilbert2d_u64 monotonic_order_hilbert2d_u64
-#define ideal_order_key monotonic_order_key
 
 #endif

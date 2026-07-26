@@ -4,9 +4,12 @@ Covers the epic's declared workload program (EPIC_ORDER_ENGINE.md section
 10): scalar sizes 1e3..1e7, ascending/reverse/uniform/skewed/duplicate-heavy
 distributions, composite records, UUIDs, strings (short and long-common-
 prefix), Python objects with cheap/expensive extractors, repeated
-median/top-k/range queries, Morton/Hilbert point clouds, the plan-telemetry
-toggle, the quantile-partition-sort prototype, native parallel argsort, and
-GIL release across threads. Every section states which cost is included, per
+median/top-k/range queries (against both recomputing and fairly cached
+competitors), Morton/Hilbert point clouds, the plan-telemetry toggle, the
+quantile-partition-sort prototype, native parallel argsort (vs a forced
+OMP_NUM_THREADS=1 subprocess baseline), GIL release across threads, and
+permutation apply/gather. Every timing reports its min..max sample spread
+next to the median. Every section states which cost is included, per
 THEORY.md's benchmark-interpretation contract.
 """
 from __future__ import annotations
@@ -25,7 +28,17 @@ from monotonic_order import Order, order
 REPEAT = 7
 
 
-def measured(callable_, repeat: int = REPEAT) -> float:
+class Timing(float):
+    """Median timing that also carries the min..max spread of its samples."""
+
+    def __new__(cls, median_value: float, low: float, high: float) -> "Timing":
+        timing = super().__new__(cls, median_value)
+        timing.low = low
+        timing.high = high
+        return timing
+
+
+def measured(callable_, repeat: int = REPEAT) -> Timing:
     samples = []
     callable_()
     gc.disable()
@@ -36,7 +49,7 @@ def measured(callable_, repeat: int = REPEAT) -> float:
             samples.append(time.perf_counter()-started)
     finally:
         gc.enable()
-    return statistics.median(samples)
+    return Timing(statistics.median(samples), min(samples), max(samples))
 
 
 def section(title: str) -> None:
@@ -53,7 +66,10 @@ def table(headers: list[str], rows: list[list[str]]) -> None:
 
 
 def ms(seconds: float) -> str:
-    return f"{seconds*1e3:.3f} ms"
+    text = f"{seconds*1e3:.3f} ms"
+    if isinstance(seconds, Timing):
+        text += f" [{seconds.low*1e3:.3f}..{seconds.high*1e3:.3f}]"
+    return text
 
 
 def ratio(a: float, b: float) -> str:
@@ -291,29 +307,61 @@ def section_repeated_queries(rng: np.random.Generator, n: int, repeats: int) -> 
         for _ in range(repeats):
             values[(values >= -0.1) & (values <= 0.1)]
 
+    # Fair cached competitor, as the epic's benchmark program requires: a
+    # manually built reference "index" (one cached np.sort) answering the
+    # same queries, instead of forced per-query recomputation.
+    cached_build_time = measured(lambda: np.sort(values), repeat=3)
+    sorted_cache = np.sort(values)
+
+    def repeated_cached_median():
+        for _ in range(repeats):
+            sorted_cache[(n-1)//2]
+
+    def repeated_cached_top_k():
+        for _ in range(repeats):
+            sorted_cache[-50:][::-1]
+
+    def repeated_cached_between():
+        for _ in range(repeats):
+            left = np.searchsorted(sorted_cache, -0.1, side="left")
+            right = np.searchsorted(sorted_cache, 0.1, side="right")
+            sorted_cache[left:right]
+
     indexed_median = measured(repeated_indexed_median, repeat=3)
     recomputed_median = measured(repeated_recomputed_median, repeat=3)
+    cached_median = measured(repeated_cached_median, repeat=3)
     indexed_top_k = measured(repeated_indexed_top_k, repeat=3)
     recomputed_top_k = measured(repeated_recomputed_top_k, repeat=3)
+    cached_top_k = measured(repeated_cached_top_k, repeat=3)
     indexed_between = measured(repeated_indexed_between, repeat=3)
     recomputed_between = measured(repeated_recomputed_between, repeat=3)
+    cached_between = measured(repeated_cached_between, repeat=3)
 
     table(
         ["Measurement", f"Time for {repeats} calls", "Ratio/reference"],
         [
             ["OrderIndex construction (one-time)", ms(index_build_time), "amortized over all queries below"],
-            [f"{repeats}x indexed median", ms(indexed_median), ratio(indexed_median, recomputed_median)+" recompute"],
-            [f"{repeats}x np.median recompute", ms(recomputed_median), "baseline"],
-            [f"{repeats}x indexed top-50", ms(indexed_top_k), ratio(indexed_top_k, recomputed_top_k)+" recompute"],
-            [f"{repeats}x np.sort()[-50:] recompute", ms(recomputed_top_k), "baseline"],
-            [f"{repeats}x indexed between(-0.1,0.1)", ms(indexed_between), ratio(indexed_between, recomputed_between)+" recompute"],
-            [f"{repeats}x boolean-mask recompute", ms(recomputed_between), "baseline"],
+            ["cached np.sort construction (one-time)", ms(cached_build_time), "the fair competitor's setup cost"],
+            [f"{repeats}x indexed median", ms(indexed_median), ratio(indexed_median, cached_median)+" cached"],
+            [f"{repeats}x cached-sorted median", ms(cached_median), "fair cached baseline"],
+            [f"{repeats}x np.median recompute", ms(recomputed_median), ratio(recomputed_median, cached_median)+" cached"],
+            [f"{repeats}x indexed top-50", ms(indexed_top_k), ratio(indexed_top_k, cached_top_k)+" cached"],
+            [f"{repeats}x cached-sorted top-50", ms(cached_top_k), "fair cached baseline"],
+            [f"{repeats}x np.sort()[-50:] recompute", ms(recomputed_top_k), ratio(recomputed_top_k, cached_top_k)+" cached"],
+            [f"{repeats}x indexed between(-0.1,0.1)", ms(indexed_between), ratio(indexed_between, cached_between)+" cached"],
+            [f"{repeats}x cached-sorted searchsorted between", ms(cached_between), "fair cached baseline"],
+            [f"{repeats}x boolean-mask recompute", ms(recomputed_between), ratio(recomputed_between, cached_between)+" cached"],
         ],
     )
     breakeven = index_build_time/max(recomputed_median/repeats-indexed_median/repeats, 1e-12)
     print()
     print(f"Break-even query count for index construction to pay off on median "
-          f"alone: ~{breakeven:.1f} queries (index bytes: {index.storage_bytes:,}).")
+          f"alone vs recomputation: ~{breakeven:.1f} queries.")
+    print(f"Retained-state cost: OrderIndex {index.storage_bytes:,} bytes vs "
+          f"cached sorted array {sorted_cache.nbytes:,} bytes. The index "
+          f"additionally returns stable payload positions (labels), which the "
+          f"value-only sorted cache cannot; between() results agree on values "
+          f"but only the index identifies which payload rows matched.")
 
 
 # --------------------------------------------------------------------------
@@ -427,24 +475,106 @@ def section_plan_telemetry_overhead() -> None:
 
 # --------------------------------------------------------------------------
 # L. Native parallel stable argsort: forced single-thread vs default.
+# OpenMP reads OMP_NUM_THREADS once at startup, so the forced-serial run has
+# to happen in a subprocess; both processes time the identical seeded input.
 # --------------------------------------------------------------------------
+_SERIAL_ARGSORT_SNIPPET = """
+import gc, statistics, time
+import numpy as np
+from monotonic_order import Order
+values = np.random.default_rng({seed}).integers(0, 97, size={n}).astype(np.int64)
+engine = Order()
+engine.reserve({n})
+engine.argsort(values)
+samples = []
+gc.disable()
+for _ in range({repeat}):
+    started = time.perf_counter()
+    engine.argsort(values)
+    samples.append(time.perf_counter()-started)
+print(statistics.median(samples))
+"""
+
+
 def section_parallel_argsort(rng: np.random.Generator, n: int) -> None:
+    import os
+    import subprocess
+    import sys
+
     section(f"L. Native parallel stable argsort (N={n:,}, duplicate-heavy)")
-    values = rng.integers(0, 97, size=n).astype(np.int64)
+    seed = 20260712
+    values = np.random.default_rng(seed).integers(0, 97, size=n).astype(np.int64)
     engine_default = Order()
     engine_default.reserve(n)
     default_time = measured(lambda: engine_default.argsort(values))
+
+    serial_env = dict(os.environ, OMP_NUM_THREADS="1")
+    serial_run = subprocess.run(
+        [sys.executable, "-c",
+         _SERIAL_ARGSORT_SNIPPET.format(seed=seed, n=n, repeat=REPEAT)],
+        env=serial_env, capture_output=True, text=True, check=True,
+    )
+    serial_time = float(serial_run.stdout.strip())
+
     table(
         ["Measurement", "Time", "Note"],
         [
+            ["Order.argsort, OMP_NUM_THREADS=1 (subprocess)", ms(serial_time),
+             "forced-serial baseline, identical seeded input"],
             ["Order.argsort, default thread count", ms(default_time),
-             "OpenMP-parallel above the 262,144-element threshold (monotonic_order.c)"],
+             f"{serial_time/default_time:.2f}x vs forced serial; OpenMP-parallel "
+             "above the 262,144-element threshold (monotonic_order.c)"],
         ],
     )
     print()
+    print("Treat the speedup with the same caution as section B: parallel")
+    print("timings on this container are machine-sensitive run to run.")
     print("Serial-vs-parallel bit-identical correctness is proven in")
     print("test_core.c (ASAN/UBSAN-checked) and")
     print("tests/test_package.py::test_large_scale_parallel_argsort_matches_stable_reference.")
+
+
+# --------------------------------------------------------------------------
+# N. Permutation apply/gather: Order.apply vs NumPy fancy indexing/np.take.
+# Included cost: gather only -- the permutation is precomputed outside the
+# timed loop for every row.
+# --------------------------------------------------------------------------
+def section_apply_gather(rng: np.random.Generator, n: int) -> None:
+    section(f"N. Permutation apply/gather (N={n:,})")
+    values = rng.standard_normal(n)
+    records = values.reshape(-1, 4) if n % 4 == 0 else values[: n - n % 4].reshape(-1, 4)
+    python_rows = list(rng.standard_normal(2_000))
+    permutation = order.argsort(values)
+    row_permutation = order.argsort(records[:, 0])
+    python_permutation = order.argsort(np.asarray(python_rows))
+
+    engine_apply = measured(lambda: order.apply(values, permutation))
+    numpy_fancy = measured(lambda: values[permutation])
+    numpy_take = measured(lambda: np.take(values, permutation))
+    engine_apply_2d = measured(lambda: order.apply(records, row_permutation))
+    numpy_fancy_2d = measured(lambda: records[row_permutation])
+    engine_apply_list = measured(lambda: order.apply(python_rows, python_permutation))
+    list_comprehension = measured(
+        lambda: [python_rows[i] for i in python_permutation])
+
+    table(
+        ["Measurement", "Time", "Ratio/reference"],
+        [
+            ["Order.apply, float64 1-D", ms(engine_apply), ratio(engine_apply, numpy_fancy)+" NumPy fancy"],
+            ["NumPy fancy indexing values[perm]", ms(numpy_fancy), "baseline"],
+            ["np.take(values, perm)", ms(numpy_take), ratio(numpy_take, numpy_fancy)+" NumPy fancy"],
+            ["Order.apply, float64 2-D rows", ms(engine_apply_2d), ratio(engine_apply_2d, numpy_fancy_2d)+" NumPy fancy"],
+            ["NumPy fancy indexing rows[perm]", ms(numpy_fancy_2d), "baseline"],
+            ["Order.apply, Python list (2,000 rows)", ms(engine_apply_list), ratio(engine_apply_list, list_comprehension)+" list comp"],
+            ["list-comprehension gather (2,000 rows)", ms(list_comprehension), "baseline"],
+        ],
+    )
+    print()
+    print("Order.apply is np.take/list gather plus an explicit O(N) permutation-")
+    print("validation pass (bincount: every index exactly once) -- that guard is")
+    print("the whole 1-D gap vs raw fancy indexing above. Wider payload rows")
+    print("amortize the validation; the raw gather itself adds nothing, per the")
+    print("phase-3 decision that a native typed gather kernel is not justified.")
 
 
 # --------------------------------------------------------------------------
@@ -621,6 +751,7 @@ def main() -> None:
     section_plan_telemetry_overhead()
     section_parallel_argsort(rng, n=1_000_000)
     section_gil_release(rng)
+    section_apply_gather(rng, n=1_000_000)
 
 
 if __name__ == "__main__":

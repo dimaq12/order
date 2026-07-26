@@ -1086,6 +1086,134 @@ class PackageTests(unittest.TestCase):
         clipped = monotonic_order.hilbert_encode(outside, bounds=bounds, bits=8, clip=True)
         self.assertEqual(clipped.clipped_coordinates, 2)
 
+    def test_engine_method_wrappers_match_free_functions(self):
+        strings = ["pear", "", "apple", "pea", "apple"]
+        self.assertTrue(np.array_equal(
+            order.strings(strings), monotonic_order.radix_string_argsort(strings)))
+        blob = b"baaab"
+        offsets = np.array([0, 1, 2, 4, 5], dtype=np.uintp)
+        self.assertTrue(np.array_equal(
+            order.bytes(blob, offsets),
+            monotonic_order.radix_bytes_argsort(blob, offsets)))
+        points = self.rng.random((200, 2))
+        bounds = ((0, 1), (0, 1))
+        self.assertTrue(np.array_equal(
+            order.morton_argsort(points, bounds=bounds, bits=16),
+            monotonic_order.morton_argsort(points, bounds=bounds, bits=16)))
+        self.assertTrue(np.array_equal(
+            order.morton_encode(points, bounds=bounds, bits=16).keys,
+            monotonic_order.morton_encode(points, bounds=bounds, bits=16).keys))
+        self.assertTrue(np.array_equal(
+            order.hilbert_argsort(points, bounds=bounds, bits=16),
+            monotonic_order.hilbert_argsort(points, bounds=bounds, bits=16)))
+        self.assertTrue(np.array_equal(
+            order.hilbert_encode(points, bounds=bounds, bits=16).keys,
+            monotonic_order.hilbert_encode(points, bounds=bounds, bits=16).keys))
+        values = self.rng.normal(size=64)
+        permutation = order.argsort(values)
+        self.assertTrue(np.array_equal(
+            order.apply(values, permutation),
+            monotonic_order.apply_order(values, permutation)))
+
+    def test_order_rank_delegates_to_bound_model(self):
+        training = self.rng.normal(size=4096)
+        with Order.fit(training, n_bins=64) as engine:
+            for probe in (-1.0, 0.0, 1.5):
+                self.assertEqual(engine.rank(probe), engine.model.rank(probe))
+        with self.assertRaises(RuntimeError):
+            Order().rank(0.0)
+
+    def test_order_index_select_matches_ordered_gather(self):
+        values = self.rng.integers(0, 50, size=501).astype(np.int64)
+        index = order.index(values)
+        expected = values[order.argsort(values)]
+        self.assertEqual(len(index), values.size)
+        for rank in (0, 1, 250, 499, 500, -1, -500):
+            self.assertEqual(index.select(rank), expected[rank])
+        with self.assertRaises(IndexError):
+            index.select(501)
+        with self.assertRaises(IndexError):
+            index.select(-502)
+
+    def test_order_index_between_inclusive_variants(self):
+        values = np.array([1, 3, 3, 5, 7], dtype=np.int64)
+        index = order.index(values)
+        expectations = {"both": [3, 3, 5], "lower": [3, 3],
+                        "upper": [5], "neither": []}
+        for inclusive, reference in expectations.items():
+            gathered, count = index.between(3, 5, inclusive=inclusive)
+            self.assertEqual(count, len(reference))
+            self.assertEqual(sorted(int(v) for v in gathered), reference)
+
+    def test_cold_warmed_and_indexed_orders_are_identical(self):
+        values = np.concatenate([
+            self.rng.normal(size=3000),
+            np.repeat(self.rng.normal(size=10), 50),
+            np.array([np.nan, -0.0, 0.0, np.inf, -np.inf]),
+        ])
+        self.rng.shuffle(values)
+        cold = Order()
+        warmed = Order.fit(values[np.isfinite(values)], n_bins=128)
+        cold_perm = cold.argsort(values)
+        warmed_perm = warmed.argsort(values)
+        indexed = warmed.index(values)
+        self.assertTrue(np.array_equal(cold_perm, warmed_perm))
+        self.assertTrue(np.array_equal(cold_perm, indexed.permutation))
+        self.assert_same_float_order(values[cold_perm], indexed.ordered())
+
+    def test_key_called_once_for_index_and_select(self):
+        records = [{"name": name, "score": score}
+                   for name, score in zip("edcba", [4, 1, 3, 1, 2])]
+        calls = []
+
+        def score(record):
+            calls.append(record["name"])
+            return np.int64(record["score"])
+
+        engine = Order(key=score)
+        index = engine.index(records)
+        self.assertEqual(calls, list("edcba"))
+        index.median()
+        index.top_k(2)
+        self.assertEqual(calls, list("edcba"))
+        calls.clear()
+        selected = engine.select(records, 0, key=score)
+        self.assertEqual(selected["score"], 1)
+        self.assertEqual(calls, list("edcba"))
+
+    def test_exact_codec_encoded_words_are_monotonic(self):
+        domains = (
+            np.array([-9, -1, 0, 1, 9, 2**62], dtype=np.int64),
+            np.array([0, 1, 5, 2**63, 2**64 - 1], dtype=np.uint64),
+            np.array([-np.inf, -1e300, -1.5, -0.0, 0.0, 2.5, np.inf]),
+            np.array(["2020-01-01", "2021-06-01", "2022-01-01"],
+                     dtype="datetime64[s]"),
+        )
+        for sorted_values in domains:
+            encoded = order.encode(sorted_values)
+            self.assertTrue(encoded.exact)
+            words = np.stack([w.astype(np.uint64) for w in encoded.words])
+            for i in range(words.shape[1] - 1):
+                left, right = words[:, i], words[:, i + 1]
+                difference = next((j for j in range(words.shape[0])
+                                   if left[j] != right[j]), None)
+                if difference is not None:
+                    self.assertLess(left[difference], right[difference])
+
+    def test_model_scalar_contract_n_iqr_and_array_queries(self):
+        training = np.arange(1001, dtype=np.float64)
+        model = MonotonicOrder(training, n_bins=32)
+        self.assertEqual(model.n, 1001)
+        self.assertAlmostEqual(model.iqr, model.q3 - model.q1)
+        self.assertAlmostEqual(model.iqr, 500.0, delta=2.0)
+        quantiles = model.quantile_array([0.0, 0.25, 0.5, 1.0])
+        self.assertEqual(quantiles.shape, (4,))
+        for q, actual in zip([0.0, 0.25, 0.5, 1.0], quantiles):
+            self.assertEqual(actual, model.quantile(q))
+        self.assertEqual(MonotonicOrder.exact_quantile(training, 0.5),
+                         np.quantile(training, 0.5))
+        model.close()
+
 
 if __name__ == "__main__":
     unittest.main()

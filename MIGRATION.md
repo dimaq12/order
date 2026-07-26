@@ -8,11 +8,19 @@ functions that duplicated it one-to-one (`radix_argsort`, `radix_lexargsort`,
 end, a thin facade calling the exact same engine code this guide points you
 to — nothing is lost, only the duplicate front door.
 
-Functions with no `Order` duplicate (`MonotonicOrder.is_sorted`, `.unique`,
-`.count_between`, `.exact_quantile`, the reference-model statistics,
-`enum_keys`, `apply_order`, `radix_string_argsort`, `radix_bytes_argsort`,
-`morton_encode`/`morton_argsort`, `hilbert_encode`/`hilbert_argsort`) are
-unaffected and remain first-class API — see "Unaffected" below.
+Two groups of module-level API were deliberately kept:
+
+- functions with no `Order` counterpart at all (`MonotonicOrder.is_sorted`,
+  `.unique`, `.count_between`, `.exact_quantile`, the reference-model
+  statistics, `enum_keys`);
+- standalone forms that need no engine instance and either return richer
+  results or skip key materialization (`apply_order`, `radix_string_argsort`,
+  `radix_bytes_argsort`, `morton_encode`/`morton_argsort`,
+  `hilbert_encode`/`hilbert_argsort`). These *do* have thin `Order` method
+  equivalents (`Order.apply`/`.strings`/`.bytes`/`.morton_argsort`/
+  `.hilbert_argsort`) so the engine surface is complete; the standalone
+  forms remain because each has a reason of its own — see "Unaffected"
+  below.
 
 ## Removed: direct replacements
 
@@ -26,7 +34,7 @@ unaffected and remain first-class API — see "Unaffected" below.
 | `bottom_k(values, k)` (`MonotonicOrder.bottom_k`, float64 values only) | `engine.bottom_k(payload, k, keys=, key=)` | The engine version orders arbitrary payloads by any supported key, not only a raw float64 value array, and returns payloads (not just sorted values). |
 | `top_k(values, k)` | `engine.top_k(payload, k, keys=, key=)` | Same relationship as `bottom_k`. |
 
-## Unaffected (no `Order` duplicate, still first-class API)
+## Unaffected (still first-class API)
 
 | Function | Why it wasn't removed |
 |---|---|

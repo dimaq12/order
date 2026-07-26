@@ -9,6 +9,42 @@ First stable release. `Order` is the sole documented runtime entry point; the
 order-engine epic (`EPIC_ORDER_ENGINE.md`) is complete. Everything below was
 delivered in this cycle.
 
+Pre-release audit sweep (five independent audits over dead code, native
+symbols, migration completeness, test coverage and benchmark coverage):
+
+- remove dead native exports `monotonic_order_sort_inplace` and
+  `monotonic_order_key` (no caller through ctypes, the extension, or
+  `test_core.c`) together with their `ideal_order.h` compat mappings, and
+  the unused `RADIX_MASK` define;
+- remove the never-adopted `MonotonicOrder.argsort`/`.index` delegating
+  methods (exactly the "duplicate front door" pattern this release
+  eliminates; `Order.argsort`/`Order.index` are the entry points) and the
+  undocumented `MonotonicOrder.percentile` alias of `.rank`;
+- correct MIGRATION.md: `apply_order`, `radix_string_argsort`,
+  `radix_bytes_argsort`, `morton_argsort`, `hilbert_argsort` *do* have thin
+  `Order` method equivalents (`.apply`/`.strings`/`.bytes`/
+  `.morton_argsort`/`.hilbert_argsort`); the standalone forms remain for
+  their own reasons, not because no engine path exists;
+- close test-law gaps (EPIC_ORDER_ENGINE.md §11): encode-level
+  monotonicity for exact scalar codecs, a cold==warmed==indexed three-way
+  agreement test, key-called-once for `index()`/`select()`,
+  `OrderIndex.select` vs ordered-gather with `__len__` and negative ranks,
+  `between` inclusive variants, engine method wrappers vs free functions,
+  `Order.rank` delegation, and `MonotonicOrder.n`/`.iqr`/`.quantile_array`/
+  `.exact_quantile`;
+- benchmark honesty fixes: section H now includes the fair *cached*
+  competitor (one `np.sort` + O(1)/`searchsorted` queries) the epic's own
+  benchmark program demands, alongside the recomputing baseline, and
+  reports retained-state bytes for both; new section N measures
+  `Order.apply` gather against NumPy fancy indexing/`np.take`; section L
+  now measures a real forced-serial (`OMP_NUM_THREADS=1` subprocess)
+  baseline instead of announcing a comparison it didn't perform; every
+  timing now prints its min..max sample spread next to the median;
+- document the full engine/index method surface in README; add a
+  superseded banner inside `EPIC_MONOTONIC_KEYS.md`; drop the stale
+  `benchmark-engine: all` Makefile prerequisite and fix the stale
+  `_native.cpython-*.so` exclude pattern in pyproject.
+
 - fix `make benchmark-engine` never actually enabling OpenMP: it set
   `OMP_NUM_THREADS`/`OMP_PROC_BIND`/`OMP_PLACES` at runtime but never passed
   `MONOTONIC_ORDER_OPENMP=1` at build time, so the parallel radix passes

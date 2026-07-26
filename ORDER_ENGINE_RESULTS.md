@@ -3,7 +3,11 @@
 Environment: 32 logical CPUs, Python 3.12.3, NumPy 2.5.1, x86-64 (this
 repository's development container — a shared/virtualized host; see
 "Parallel performance is unreliable on this machine" below). Median of 7
-machine-warmed calls unless a section states otherwise. This is one
+machine-warmed calls unless a section states otherwise. The benchmark
+script now also prints each timing's `[min..max]` sample spread next to
+the median; sections H, L and N below were re-measured 2026-07-26 with
+that script revision (spreads shown), while the other sections retain
+their 2026-07-12 medians from the same script and machine. This is one
 machine's measurements, not a universal performance claim — see THEORY.md
 §13 for how to read these numbers and the epic's "Honest performance
 thesis" for what is and is not claimed.
@@ -225,25 +229,44 @@ exactly once per indexed item"
 
 ## H. Repeated order-statistic queries (N=1,000,000, 1,001 queries)
 
+The epic's benchmark program requires a cached operator to be compared
+with a *cached* competitor, not only with forced recomputation. This
+section now reports both: the recomputing baseline (what naive repeated
+querying costs) and the fair cached competitor — one `np.sort` retained,
+`O(1)` element reads for median/top-k and `np.searchsorted` for ranges.
+
 | Measurement | Time for 1,001 calls | Ratio/reference |
 |---|---:|---:|
-| OrderIndex construction (one-time) | 10.493 ms | amortized over all queries below |
-| 1,001x indexed median | 1.106 ms | 0.00021x recompute |
-| 1,001x np.median recompute | 5,209.932 ms | baseline |
-| 1,001x indexed top-50 | 1.153 ms | 0.00031x recompute |
-| 1,001x np.sort()[-50:] recompute | 3,752.846 ms | baseline |
-| 1,001x indexed between(-0.1,0.1) | 60.726 ms | 0.049x recompute |
-| 1,001x boolean-mask recompute | 1,230.126 ms | baseline |
+| OrderIndex construction (one-time) | 10.527 ms [10.300..10.593] | amortized over all queries below |
+| cached np.sort construction (one-time) | 3.761 ms [3.748..3.848] | the fair competitor's setup cost |
+| 1,001x indexed median | 1.100 ms [1.097..1.100] | 26.211x cached |
+| 1,001x cached-sorted median | 0.042 ms [0.042..0.042] | fair cached baseline |
+| 1,001x np.median recompute | 5,382.426 ms [5,381.869..5,410.847] | recomputing baseline |
+| 1,001x indexed top-50 | 1.182 ms [1.180..1.187] | 11.782x cached |
+| 1,001x cached-sorted top-50 | 0.100 ms [0.100..0.102] | fair cached baseline |
+| 1,001x np.sort()[-50:] recompute | 3,752.785 ms [3,750.821..3,754.873] | recomputing baseline |
+| 1,001x indexed between(-0.1,0.1) | 70.856 ms [70.744..70.888] | 47.542x cached |
+| 1,001x cached-sorted searchsorted between | 1.490 ms [1.485..1.495] | fair cached baseline |
+| 1,001x boolean-mask recompute | 1,236.899 ms [1,231.829..1,238.321] | recomputing baseline |
 
-Break-even query count for index construction to pay off on median alone:
-**~2.0 queries** this run (`OrderIndex` construction includes one
-N=1,000,000 argsort, so it inherits section B/C's variance — expect this
-number to range roughly 2-5 depending on machine conditions; the per-query
-costs below it do not use the parallel path and are stable). Retained state
-is 32,000,000 bytes (keys + ascending permutation, `int64`/`intp` at 8
-bytes each). The dramatic per-query wins (>1000x for median/top-k) are
-structural (`O(1)` cached read vs. `O(N log N)` recomputation) and hold
-regardless of threading variance.
+Honest reading, in three layers:
+
+1. **Vs recomputation** the index wins dramatically (>1000x for
+   median/top-k) — structural `O(1)`-vs-`O(N log N)`, holds regardless of
+   threading variance. Break-even vs recomputation: **~2.0 queries**.
+2. **Vs the fair cached competitor** the index *loses* on raw per-query
+   time (12-48x here): a value-only sorted array is a flat 8,000,000-byte
+   cache with nothing but a memory read per query, while `OrderIndex`
+   retains 32,000,000 bytes (keys + permutation) and answers through
+   Python method calls.
+3. **What the extra memory and time buy**: the index returns stable
+   *payload positions*, not just values — `top_k`/`between`/`select`
+   identify which payload rows matched and preserve stable equal-key
+   order, and the same index serves arbitrary payload types and composite
+   keys. The cached sorted array answers value-only queries over one
+   scalar array and cannot say which rows produced them. Pick per
+   workload; for pure value queries over one float array, cache
+   `np.sort` — this report will not pretend otherwise.
 
 ## I. Morton/Hilbert spatial point clouds (N=500,000)
 
@@ -308,17 +331,23 @@ stable, not subject to the variance discussed above.
 
 ## L. Native parallel stable argsort (N=1,000,000, duplicate-heavy)
 
+The forced-serial baseline runs in a subprocess with `OMP_NUM_THREADS=1`
+(libgomp reads the thread count once at startup) over the identical seeded
+input, so this is now a real serial-vs-parallel argsort comparison rather
+than a single unreferenced row.
+
 | Measurement | Time | Note |
 |---|---:|---:|
-| `Order.argsort`, default thread count | 5.183 ms | OpenMP-parallel above the 262,144-element threshold |
+| `Order.argsort`, OMP_NUM_THREADS=1 (subprocess) | 11.272 ms | forced-serial baseline, identical seeded input |
+| `Order.argsort`, default thread count | 5.122 ms [5.064..5.270] | 2.20x vs forced serial; OpenMP-parallel above the 262,144-element threshold |
 
-This row now genuinely exercises the parallel path (it did not in any
-report before the first correction above). Its absolute time is,
-predictably, also subject to the section B/C variance. What is **not**
+This run measured a 2.20x parallel speedup for argsort — but treat it with
+exactly the section B caution: parallel timings on this container have
+measured both wins and losses for identical configurations. What is **not**
 variance-prone: serial-vs-parallel bit-identical *correctness*, proven
-independently in `test_core.c` (`make asan`, always correct) and now also
-via the real Python extension (`make test-openmp`/`make asan-python-openmp`,
-new this pass — both clean under ASAN/UBSAN).
+independently in `test_core.c` (`make asan`, always correct) and via the
+real Python extension (`make test-openmp`/`make asan-python-openmp`, both
+clean under ASAN/UBSAN).
 
 ## M. GIL release across concurrent Python threads
 
@@ -337,6 +366,30 @@ reports). The trustworthy claim here is not this benchmark number but
 `test_native_calls_release_the_gil_for_real_multicore_speedup`, an isolated
 test with a conservative 1.8x pass/fail floor, which passed in every
 `make test-openmp` run performed while preparing this report.
+
+## N. Permutation apply/gather (N=1,000,000)
+
+Included cost: gather only — the permutation is precomputed outside the
+timed loop for every row.
+
+| Measurement | Time | Ratio/reference |
+|---|---:|---:|
+| Order.apply, float64 1-D | 3.151 ms [3.125..3.190] | 2.813x NumPy fancy |
+| NumPy fancy indexing values[perm] | 1.120 ms [1.092..1.160] | baseline |
+| np.take(values, perm) | 0.842 ms [0.839..0.847] | 0.752x NumPy fancy |
+| Order.apply, float64 2-D rows | 0.642 ms [0.611..0.646] | 0.357x NumPy fancy |
+| NumPy fancy indexing rows[perm] | 1.798 ms [1.779..1.812] | baseline |
+| Order.apply, Python list (2,000 rows) | 0.091 ms [0.088..0.097] | 1.596x list comp |
+| list-comprehension gather (2,000 rows) | 0.057 ms [0.056..0.057] | baseline |
+
+`Order.apply` is `np.take`/list gather plus an explicit `O(N)`
+permutation-validation pass (bincount: every index appears exactly once) —
+that guard is the whole 1-D gap vs raw fancy indexing, and it is a
+deliberate safety contract (`apply_order` rejects malformed permutations
+loudly instead of silently gathering garbage). Wider payload rows amortize
+the validation cost below the raw-fancy-indexing baseline (the 2-D row).
+The raw gather itself adds nothing over NumPy, consistent with the phase-3
+decision that a native typed gather kernel is not justified.
 
 ## Parallel performance is unreliable on this machine
 
@@ -367,6 +420,7 @@ not parallelized, consistently ~2.2-2.4x faster), and index amortization
 | Does unbound (`OMP_PROC_BIND` unset) parallelism ever help? | **No, never observed to**, in this report or the isolated runs done while preparing it — always at or below single-thread performance, because barrier-synchronized parallel passes stall on the slowest-scheduled worker. |
 | Does fitted planning help? | **Yes, reliably** — ~2.2-2.4x on `select` for both duplicate-heavy (atom) and continuous (interval) fitted probes, not parallelized so not subject to the variance above, always exact. |
 | Does the quantile-partition-sort prototype help? | **No** — loses 2.7-5.3x to the direct kernel regardless of threading variance, because its own buckets are too small to individually clear the parallel threshold. |
-| Does indexing amortize? | **Yes, dramatically and reliably** for point queries (>1000x faster than recomputation for median/top-k; this is a structural `O(1)`-vs-`O(N log N)` fact, not threading-dependent). |
+| Does indexing amortize? | **Yes vs recomputation** (>1000x for median/top-k, structural, not threading-dependent) — but a value-only cached `np.sort` array answers pure value queries 12-48x faster than the index per query at a quarter of the retained bytes (section H); the index's advantage is stable payload positions, composite keys and arbitrary payload types, not raw per-query speed. |
+| Does `Order.apply` add gather overhead? | **Only its declared permutation-validation guard** — the raw gather matches NumPy; validation costs ~2x on 1-D float64 at N=1e6 and amortizes below the NumPy baseline for wider rows (section N). |
 | Is the GIL actually released? | **Yes** — confirmed by an isolated test with a conservative pass/fail floor, not by this file's noisy benchmark section. |
 | Is native parallel argsort correct? | **Yes**, and for the first time actually verified against real parallel execution through the Python extension (`make test-openmp`/`make asan-python-openmp`), not just the standalone C harness. |

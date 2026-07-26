@@ -723,16 +723,6 @@ class MonotonicOrder:
             self._engine = order
         return self._engine
 
-    def argsort(self, keys: object, *, descending: object = False,
-                nulls: object = "last") -> np.ndarray:
-        """Order keys through the engine associated with this fitted model."""
-        return self.engine.argsort(keys, descending=descending, nulls=nulls)
-
-    def index(self, payload: object, *, keys: object | None = None, key=None,
-              nulls: object = "last", axis: int = 0):
-        """Build an exact reusable index through the associated engine."""
-        return self.engine.index(payload, keys=keys, key=key, nulls=nulls, axis=axis)
-
     def _require_open(self) -> ct.c_void_p:
         ptr = getattr(self, "_ptr", None)
         if not ptr:
@@ -799,8 +789,6 @@ class MonotonicOrder:
     def rank(self, value: float) -> float:
         """Return an approximate normalized rank in the fitted CDF."""
         return float(_LIB.monotonic_order_rank(self._require_open(), float(value)))
-
-    percentile = rank
 
     def rank_array(self, values: ArrayInput) -> np.ndarray:
         """Return approximate normalized ranks in the fitted CDF."""

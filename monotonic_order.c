@@ -10,7 +10,6 @@
 
 #define RADIX_BITS 13u
 #define RADIX_SIZE (1u << RADIX_BITS)
-#define RADIX_MASK (RADIX_SIZE - 1u)
 #define RADIX_PASSES 5u
 
 struct MonotonicOrder {
@@ -216,10 +215,6 @@ static int try_integer_counting_sort(const double *values, size_t n, double *out
     return 1;
 }
 
-unsigned long long monotonic_order_key(double value) {
-    return (unsigned long long)order_key_u64(value);
-}
-
 int monotonic_order_sort(const double *values, size_t n, double *out,
                      double *workspace) {
     if ((n != 0u && (values == NULL || out == NULL || workspace == NULL)) ||
@@ -396,17 +391,6 @@ int monotonic_order_sort(const double *values, size_t n, double *out,
     }
     if (src != out) memcpy(out, src, n * sizeof(double));
     return 1;
-}
-
-int monotonic_order_sort_inplace(double *values, size_t n, double *workspace) {
-    if (n == 0u) return 1;
-    if (values == NULL || workspace == NULL || values == workspace) return 0;
-    double *second = (double *)malloc(n * sizeof(double));
-    if (second == NULL) return 0;
-    const int ok = monotonic_order_sort(values, n, second, workspace);
-    if (ok) memcpy(values, second, n * sizeof(double));
-    free(second);
-    return ok;
 }
 
 int monotonic_order_is_sorted(const double *values, size_t n) {

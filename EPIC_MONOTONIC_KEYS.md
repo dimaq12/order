@@ -1,5 +1,10 @@
 # Epic: Universal Ordering by Monotonic Keys
 
+> **SUPERSEDED — historical record.** The standalone-function API shown in
+> the examples below (`radix_argsort`, `order_by`, `sort`, `top_k`, ...) was
+> removed in 1.0.0 in favor of the `Order` engine. See `MIGRATION.md` for
+> replacements and `EPIC_ORDER_ENGINE.md` for the current architecture.
+
 **Target:** `monotonic-order` 0.2–0.7
 
 **Status:** numeric Phase 1 shipped in `0.2.0`; multiword/UUID/datetime core

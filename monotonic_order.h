@@ -39,7 +39,6 @@ MONOTONIC_ORDER_API void monotonic_order_rank_array(const MonotonicOrder *order,
 /* Exact operations on the supplied array. NaNs are placed last. */
 MONOTONIC_ORDER_API int monotonic_order_sort(const double *values, size_t n, double *out,
                                      double *workspace);
-MONOTONIC_ORDER_API int monotonic_order_sort_inplace(double *values, size_t n, double *workspace);
 MONOTONIC_ORDER_API int monotonic_order_is_sorted(const double *values, size_t n);
 MONOTONIC_ORDER_API size_t monotonic_order_unique_sorted(const double *sorted, size_t n, double *out);
 
@@ -101,9 +100,6 @@ MONOTONIC_ORDER_API int monotonic_order_hilbert2d_u64(const unsigned long long *
                                                const unsigned long long *y,
                                                size_t n, unsigned bits,
                                                unsigned long long *out);
-
-/* IEEE-754 total-order key used by the exact radix operator. */
-MONOTONIC_ORDER_API unsigned long long monotonic_order_key(double value);
 
 #ifdef __cplusplus
 }

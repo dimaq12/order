@@ -338,7 +338,7 @@ margin; one-shot selection is compared honestly with `np.partition`.
 - [x] general quantile partition prototype for continuous distributions
   (`Order.quantile_partition_sort`; exact by construction; **honestly
   benchmarked as not yet beating the direct kernel** — see
-  ORDER_ENGINE_RESULTS.md section I and THEORY.md §12.6 for the measured
+  ORDER_ENGINE_RESULTS.md section J and THEORY.md §12.6 for the measured
   root cause and what a winning version would need);
 - [x] broader adversarial skew/duplicates evaluation (all-duplicate, heavy
   power-law skew, multi-cluster, sawtooth — exactness held in every case);
@@ -369,11 +369,13 @@ universal exact path.
   ASAN/UBSAN and runs the full test suite under it via `LD_PRELOAD`;
   `tests/test_properties.py`, 9 Hypothesis property tests against
   independent references — all clean);
-- [x] cold/warm/indexed benchmark report (`ORDER_ENGINE_RESULTS.md`, 12
+- [x] cold/warm/indexed benchmark report (`ORDER_ENGINE_RESULTS.md`, 14
   sections: size scaling 1e3-1e7, distribution shapes, composite/UUID/string
-  keys, cheap/expensive extractors, repeated-query amortization, Morton/
-  Hilbert, fitted planning incl. the new prototype's honest negative result,
-  plan-telemetry overhead, parallel argsort, GIL release);
+  keys, cheap/expensive extractors, repeated-query amortization against both
+  recomputing and fairly cached competitors, Morton/Hilbert, fitted planning
+  incl. the new prototype's honest negative result, plan-telemetry overhead,
+  parallel argsort vs a forced-serial baseline, GIL release, permutation
+  apply/gather);
 - [x] complete theory-to-code correspondence (THEORY.md §5.4-5.5, §12.4-12.6
   cover the parallel-argsort extension, GIL release, `OrderIndex` retained
   state, plan telemetry, and the quantile-partition-sort prototype);
