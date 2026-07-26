@@ -3,9 +3,10 @@
 **Target:** MonotonicOrder 1.1.0 (phases 1-5); phase 6 is design-gated and
 may move to 1.2.0.
 
-**Status:** phases 1-5 COMPLETE — released as 1.1.0 (2026-07-26). Phase 6
-(precomputed-order features) remains design-gated for 1.2; the multiword
-`lexargsort` two-level port is the one deferred phase-1 item. Prototype
+**Status:** phases 1-5 COMPLETE — released as 1.1.0 (2026-07-26),
+including the same-day follow-ups (multiword lexargsort two-level port,
+float64 encode speedup, fresh-vs-fresh comparison corrections). Phase 6
+(precomputed-order features) remains design-gated for 1.2. Prototype
 evidence: `EPIC_SORT_PERFORMANCE.md` §8, §11, §12.
 
 **Primary objective:** integrate the validated two-level (MSD-then-LSD)
@@ -62,8 +63,13 @@ kernel) `lexargsort`. This is why phase 1 is argsort, not sort.
   concentrated keys 1M 14.85→5.81 ms (2.6x), 10M 581→115.5 ms (5.0x);
   full-range uniform keys (worst case for the partition: all buckets tiny)
   1M 14.80→9.18 ms (1.6x), 10M 547→162 ms (3.4x);
-- [ ] multiword `lexargsort_u64` analogue — deferred, needs its own
-  prototype + measurement (tracked for a later phase);
+- [x] multiword `lexargsort_u64` analogue — landed same-day after the
+  main release: MSD partition on the most-significant word bucket-groups
+  all words into the pooled n_words*n workspace, per-bucket LSD word
+  refinements via a local permutation (one gather per word total vs five
+  per word flat). Same-process A/B: 1.58-1.62x on composite/float shapes,
+  0.97x accepted worst case (full-range 2-word at 1M). Verified against
+  references incl. the all-equal-msw single-bucket shape, ASAN clean;
 - [x] `j` selection: `floor(log2 n) - 3` clamped to [8, 18] — sweep-verified
   against the measured optimum at every N from 100k to 10M on both key
   shapes (the earlier [.,19] clamp lost 14% at 10M uniform; 18 is the

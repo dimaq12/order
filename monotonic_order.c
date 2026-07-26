@@ -662,6 +662,111 @@ static int radix_sort_two_level(const double *values, size_t n, double *out,
     return 1;
 }
 
+/* Two-level multiword lexicographic argsort. The flat kernel pays five
+   indirect-gather passes per word; here one stable MSD partition on the
+   most-significant word's top bits scatters ALL words bucket-grouped into
+   the caller's n_words*n workspace (one sequential-read scatter per word,
+   total), after which every refinement pass is bucket-local and
+   cache-resident: LSD by each lower word (full width, least-significant
+   word first) then the most-significant word's remaining bits, all via a
+   local permutation. Transient state is O(largest bucket) only. */
+static int radix_lexargsort_two_level(const uint64_t *words, size_t n_words,
+                                      size_t n, size_t *indices,
+                                      size_t *workspace) {
+#if SIZE_MAX < UINT64_MAX
+    (void)words; (void)n_words; (void)n; (void)indices; (void)workspace;
+    return 0;
+#else
+    const unsigned top_bits = two_level_partition_bits(n);
+    const unsigned shift = 64u - top_bits;
+    const size_t bucket_count = (size_t)1u << top_bits;
+    const uint64_t *msw = words; /* word 0 is most significant */
+    size_t *offsets = (size_t *)calloc(bucket_count + 1u, sizeof(size_t));
+    size_t *cursor = (size_t *)malloc(bucket_count * sizeof(size_t));
+    if (offsets == NULL || cursor == NULL) {
+        free(offsets);
+        free(cursor);
+        return 0;
+    }
+    for (size_t i = 0u; i < n; ++i) ++offsets[(size_t)(msw[i] >> shift) + 1u];
+    size_t largest = 0u;
+    for (size_t b = 0u; b < bucket_count; ++b) {
+        if (offsets[b + 1u] > largest) largest = offsets[b + 1u];
+        offsets[b + 1u] += offsets[b];
+    }
+    /* key_local + perm + two lsd_radix_soa scratch halves */
+    size_t *local = largest >= 2u
+        ? (size_t *)malloc(4u * largest * sizeof(size_t)) : NULL;
+    if (largest >= 2u && local == NULL) {
+        free(offsets);
+        free(cursor);
+        return 0;
+    }
+    memcpy(cursor, offsets, bucket_count * sizeof(size_t));
+    for (size_t i = 0u; i < n; ++i) {
+        const size_t slot = cursor[(size_t)(msw[i] >> shift)]++;
+        for (size_t w = 0u; w < n_words; ++w) {
+            workspace[w * n + slot] = (size_t)words[w * n + i];
+        }
+        indices[slot] = i;
+    }
+    size_t *key_local = local;
+    size_t *perm = local == NULL ? NULL : local + largest;
+    size_t *scratch = local == NULL ? NULL : local + 2u * largest;
+    for (size_t b = 0u; b < bucket_count; ++b) {
+        const size_t begin = offsets[b];
+        const size_t size = offsets[b + 1u] - begin;
+        if (size < 2u) continue;
+        for (size_t k = 0u; k < size; ++k) perm[k] = k;
+        for (size_t w = n_words; w-- > 0u;) {
+            const unsigned bit_count = w == 0u ? shift : 64u;
+            if (bit_count == 0u) continue;
+            const size_t *bucket_word = workspace + w * n + begin;
+            for (size_t k = 0u; k < size; ++k) {
+                key_local[k] = bucket_word[perm[k]];
+            }
+            if (size < INSERTION_CUTOFF) {
+                insertion_sort_soa(key_local, perm, size);
+            } else {
+                lsd_radix_soa(key_local, perm, size, scratch,
+                              scratch + largest, bit_count);
+            }
+        }
+        for (size_t k = 0u; k < size; ++k) {
+            key_local[k] = indices[begin + perm[k]];
+        }
+        memcpy(indices + begin, key_local, size * sizeof(size_t));
+    }
+    free(offsets);
+    free(cursor);
+    free(local);
+    return 1;
+#endif
+}
+
+int monotonic_order_lexargsort_two_level_u64(const unsigned long long *raw_words,
+                                             size_t n_words, size_t n,
+                                             size_t *indices,
+                                             size_t *workspace) {
+    const uint64_t *words = (const uint64_t *)raw_words;
+    if (n_words == 0u ||
+        (n != 0u && (words == NULL || indices == NULL || workspace == NULL)) ||
+        indices == workspace || (n != 0u && n_words > SIZE_MAX / n)) return 0;
+    if (n == 0u) return 1;
+#ifdef _OPENMP
+    if (radix_parallel_threads(n) != 0) {
+        return monotonic_order_lexargsort_u64(raw_words, n_words, n,
+                                              indices, workspace);
+    }
+#endif
+    if (n >= TWO_LEVEL_MIN_N &&
+        radix_lexargsort_two_level(words, n_words, n, indices, workspace)) {
+        return 1;
+    }
+    return monotonic_order_lexargsort_u64(raw_words, n_words, n,
+                                          indices, workspace);
+}
+
 int monotonic_order_argsort_path(size_t n) {
 #ifdef _OPENMP
     if (n >= 262144u && radix_parallel_threads(n) != 0) return 1;

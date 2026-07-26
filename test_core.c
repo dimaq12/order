@@ -136,8 +136,57 @@ static void test_two_level_value_sort_matches_reference(void) {
     free(values); free(out); free(workspace); free(expected);
 }
 
+/* Two-level multiword lexargsort (n >= 32768 serial) against the labelled
+   reference; the wide workspace holds n_words*n bucket-grouped words. */
+static void test_two_level_lexargsort_matches_reference(void) {
+    const size_t n = 40000u;
+    unsigned long long *words = (unsigned long long *)malloc(2u * n * sizeof(*words));
+    size_t *permutation = (size_t *)malloc(n * sizeof(*permutation));
+    size_t *workspace = (size_t *)malloc(2u * n * sizeof(*workspace));
+    size_t *expected = (size_t *)malloc(n * sizeof(*expected));
+    assert(words && permutation && workspace && expected);
+    unsigned long long state = 0x13198A2E03707344ULL;
+    for (size_t i = 0; i < n; ++i) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        words[i] = (state >> 33) % 5u;       /* coarse most-significant word */
+        words[n + i] = (state >> 13) % 97u;  /* finer least-significant word */
+    }
+    assert(monotonic_order_lexargsort_two_level_u64(words, 2u, n,
+                                                    permutation, workspace));
+    {
+        LabeledKey *labeled = (LabeledKey *)malloc(n * sizeof(*labeled));
+        assert(labeled != NULL);
+        for (size_t i = 0; i < n; ++i) {
+            labeled[i].key = words[i] * 100000ULL + words[n + i];
+            labeled[i].index = i;
+        }
+        qsort(labeled, n, sizeof(*labeled), compare_labeled_key);
+        for (size_t i = 0; i < n; ++i) expected[i] = labeled[i].index;
+        free(labeled);
+    }
+    assert(memcmp(permutation, expected, n * sizeof(size_t)) == 0);
+    /* all-equal most-significant word: everything lands in one bucket */
+    for (size_t i = 0; i < n; ++i) words[i] = 7u;
+    assert(monotonic_order_lexargsort_two_level_u64(words, 2u, n,
+                                                    permutation, workspace));
+    {
+        LabeledKey *labeled = (LabeledKey *)malloc(n * sizeof(*labeled));
+        assert(labeled != NULL);
+        for (size_t i = 0; i < n; ++i) {
+            labeled[i].key = words[n + i];
+            labeled[i].index = i;
+        }
+        qsort(labeled, n, sizeof(*labeled), compare_labeled_key);
+        for (size_t i = 0; i < n; ++i) expected[i] = labeled[i].index;
+        free(labeled);
+    }
+    assert(memcmp(permutation, expected, n * sizeof(size_t)) == 0);
+    free(words); free(permutation); free(workspace); free(expected);
+}
+
 int main(void) {
     test_two_level_value_sort_matches_reference();
+    test_two_level_lexargsort_matches_reference();
     test_large_scale_parallel_argsort_matches_reference();
     test_two_level_argsort_adversarial_shapes();
     const size_t n = 10000u;

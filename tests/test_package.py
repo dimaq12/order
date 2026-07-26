@@ -875,6 +875,25 @@ class PackageTests(unittest.TestCase):
                             np.nan, self.rng.standard_normal(n))
         self.assert_same_float_order(order.sort(with_nan), np.sort(with_nan))
 
+    def test_two_level_lexargsort_matches_numpy_lexsort(self):
+        # n >= 32768 engages the multiword two-level path (serial builds).
+        n = 40_000
+        coarse = self.rng.integers(0, 5, size=n).astype(np.int64)
+        fine = self.rng.integers(0, 97, size=n).astype(np.int64)
+        self.assertTrue(np.array_equal(order.lexargsort(coarse, fine),
+                                       np.lexsort((fine, coarse))))
+        hot = np.zeros(n, dtype=np.int64)
+        self.assertTrue(np.array_equal(order.lexargsort(hot, fine),
+                                       np.lexsort((fine, hot))))
+        f1 = self.rng.random(n)
+        f2 = self.rng.random(n)
+        self.assertTrue(np.array_equal(order.lexargsort(f1, f2),
+                                       np.lexsort((f2, f1))))
+        mixed = order.lexargsort(coarse, fine, descending=(False, True))
+        expected = np.asarray(sorted(
+            range(n), key=lambda i: (coarse[i], -fine[i])))
+        self.assertTrue(np.array_equal(mixed, expected))
+
     def test_argsort_plan_reports_two_level_path(self):
         engine = Order()
         small = engine.explain(np.arange(1_000, dtype=np.int64))

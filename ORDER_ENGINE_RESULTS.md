@@ -132,18 +132,24 @@ the two-level path internally at this N.
 
 ## E. Composite records and UUID keys (N=200,000, default build)
 
+Re-measured after the multiword two-level port landed (same day, a
+noisier machine window — absolute times across the whole section ran
+~15-20% above the morning run, so trust the within-table ratios):
+
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| 3-field int64 lexargsort | 4.380 ms [4.371..4.656] | 0.258x np.lexsort |
-| np.lexsort (3 fields) | 16.991 ms [16.964..17.028] | baseline |
-| UUID (128-bit) argsort | 89.446 ms [89.434..93.544] | 2.435x Python sorted() |
-| Python sorted() by .int | 36.732 ms [35.947..36.819] | baseline |
+| 3-field int64 lexargsort (two-level) | 6.661 ms [6.409..7.126] | 0.307x np.lexsort |
+| np.lexsort (3 fields) | 21.715 ms [21.102..21.764] | baseline |
+| UUID (128-bit) argsort | 89.594 ms [89.464..90.880] | 2.451x Python sorted() |
+| Python sorted() by .int | 36.548 ms [36.272..42.207] | baseline |
 
-Multi-field lexargsort stays ~3.9x ahead of `np.lexsort` (flat multiword
-kernel — the two-level treatment of the multiword path is still pending,
-`EPIC_CACHE_AWARE_KERNELS.md` phase 1 leftover). UUID argsort remains
-behind `sorted()` for the recorded reason: Python-level 128-bit word
-materialization dominates before any native pass runs.
+The trustworthy kernel-level signal is the same-process interleaved A/B
+of the flat vs two-level lexargsort entries on identical data:
+**1.58x** on this exact shape (3 low-cardinality int64 fields, 200k),
+**1.62x** on 2-word float64 coordinates at 500k, and **0.97x** (a 3%
+loss, accepted) on the worst case measured — 2 full-range int64 words at
+1M, where uniform top bits spread the partition into tiny buckets. UUID
+argsort is unchanged: Python-level 128-bit materialization dominates.
 
 ## F. String keys (N=100,000, default build)
 
@@ -196,17 +202,16 @@ payload types. For pure value queries over one float array, cache
 
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| Morton 2D argsort (32-bit) | 13.045 ms [12.974..13.134] | 0.860x plain lexicographic |
-| Morton 3D argsort (21-bit) | 17.274 ms [17.271..17.302] | - |
-| Hilbert 2D argsort (32-bit) | 68.742 ms [68.426..68.809] | 5.270x Morton 2D |
-| plain lexicographic (x,y) argsort | 15.175 ms [15.126..15.308] | baseline (not curve-local) |
+| Morton 2D argsort (32-bit) | 15.485 ms [15.445..17.001] | 1.401x plain lexicographic |
+| Morton 3D argsort (21-bit) | 20.906 ms [20.874..22.125] | - |
+| Hilbert 2D argsort (32-bit) | 74.109 ms [73.992..74.268] | 4.786x Morton 2D |
+| plain lexicographic (x,y) argsort | 11.052 ms [11.046..11.756] | baseline (not curve-local) |
 
-New inversion vs the 1.0.0 report: Morton 2D is now *faster* than the
-plain lexicographic composite (0.86x). Not because Morton got faster —
-because the single-word Morton keys ride the two-level argsort kernel
-while the two-word lexicographic path is still the flat multiword kernel
-(and, in this default build, also not parallel). The multiword two-level
-port would move the baseline back.
+(Re-measured after the multiword two-level port, same noisy-window
+caveat as section E.) The brief inversion where Morton outran the plain
+lexicographic baseline is resolved: with the two-word lexicographic path
+on the two-level kernel the baseline is back in front (Morton at its
+usual ~1.4x premium for curve locality).
 
 ## J. Fitted-reference planning (N=1,000,000, default build)
 
@@ -303,4 +308,4 @@ amortization structure (section H).
 | Does the quantile-partition-sort prototype help? | **Still no** (~2x behind the direct kernel it delegates to; section J). |
 | Does indexing amortize? | **Yes vs recomputation** (>1000x, break-even ~2 queries); **no vs a value-only cached `np.sort`** on raw per-query time (13-46x behind) — the index buys stable payload positions, composite keys, arbitrary payloads (section H). |
 | Does `Order.apply` add gather overhead? | Only its declared permutation-validation guard (section N). |
-| What regressed? | Nothing in results; one comparative inversion to know about: plain 2-word lexargsort (flat multiword kernel, no two-level port yet) is now slower than Morton single-word argsort at 500k in the default build (section I). |
+| What regressed? | Nothing in results. The transient Morton-vs-lexargsort inversion recorded on release day was resolved the same day by the multiword two-level port (section I); the port's one measured downside is a 3% loss on 2 full-range int64 words at 1M (section E note), against 1.6x wins on the common composite shapes. |

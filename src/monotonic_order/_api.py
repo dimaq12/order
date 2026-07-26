@@ -56,6 +56,10 @@ _LIB.monotonic_order_lexargsort_u64.argtypes = [
     _U64_1D, ct.c_size_t, ct.c_size_t, _UINTP_1D, _UINTP_1D,
 ]
 _LIB.monotonic_order_lexargsort_u64.restype = ct.c_int
+_LIB.monotonic_order_lexargsort_two_level_u64.argtypes = [
+    _U64_1D, ct.c_size_t, ct.c_size_t, _UINTP_1D, _UINTP_1D,
+]
+_LIB.monotonic_order_lexargsort_two_level_u64.restype = ct.c_int
 _LIB.monotonic_order_select_lex_u64.argtypes = [
     _U64_1D, ct.c_size_t, ct.c_size_t, ct.c_size_t,
     ct.POINTER(ct.c_size_t), _UINTP_1D,
@@ -226,6 +230,11 @@ def _native_lexargsort_into(words: list[np.ndarray], indices: np.ndarray,
         return
     matrix = np.ascontiguousarray(np.vstack(words), dtype=np.uint64)
     flat = matrix.ravel()
+    if workspace.size >= size * len(words):
+        wide_scratch = workspace[:size * len(words)]
+        if _LIB.monotonic_order_lexargsort_two_level_u64(
+                flat, len(words), size, output, wide_scratch):
+            return
     if not _LIB.monotonic_order_lexargsort_u64(flat, len(words), size, output, scratch):
         raise RuntimeError("native radix lexargsort failed")
 

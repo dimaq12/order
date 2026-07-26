@@ -47,6 +47,18 @@ references on adversarial shapes under ASAN/UBSAN — only speed changed.
 - direct contract tests for `OrderRuntime` kernel wrappers, `DriftReport`,
   `RunMetadata.nbytes` and `ReferenceProfile.interval`; adversarial
   two-level shape tests in both the C harness and the Python suite;
+- **two-level multiword lexargsort**
+  (`monotonic_order_lexargsort_two_level_u64`): one stable MSD partition
+  on the most-significant word bucket-groups *all* words into a pooled
+  `n_words*n` workspace, replacing five indirect-gather passes per word
+  with one gather per word plus cache-local refinements. Same-process
+  A/B vs the flat kernel: 1.58x (3 low-cardinality int64 fields, 200k),
+  1.62x (2-word float64, 500k), 0.97x accepted worst case (2 full-range
+  int64 words, 1M). Dispatches itself (parallel flat when OpenMP engages,
+  two-level for serial n >= 32768, flat otherwise/on allocation failure);
+  the original `monotonic_order_lexargsort_u64` C entry is unchanged.
+  This also resolves the release-day Morton-vs-lexargsort inversion in
+  ORDER_ENGINE_RESULTS.md section I;
 - **float64 key encoding 42% faster** (two vector passes, no `astype`
   copy — was `where(...).astype` at ~4 passes): at 10M this was 111 ms,
   nearly the cost of the sort kernel itself, now 64 ms; benefits every

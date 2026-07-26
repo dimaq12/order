@@ -448,10 +448,14 @@ class OrderRuntime:
             raise ValueError("at least one encoded key word is required")
         size = words[0].size
         indices = np.empty(size, dtype=np.uintp)
+        # Multiword keys reserve n_words*size so the two-level lexargsort
+        # can bucket-group every word in the pooled workspace (grow-only,
+        # so repeated calls pay nothing extra).
+        workspace_size = size * len(words)
         with self._lock:
-            reused = self._ensure_index(size)
+            reused = self._ensure_index(workspace_size)
             _native_lexargsort_into(
-                list(words), indices, self._index_workspace[:size],
+                list(words), indices, self._index_workspace[:workspace_size],
             )
             capacity = int(self._index_workspace.size)
         return indices, reused, capacity

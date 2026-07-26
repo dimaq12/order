@@ -42,6 +42,16 @@ MONOTONIC_ORDER_API int monotonic_order_sort(const double *values, size_t n, dou
 MONOTONIC_ORDER_API int monotonic_order_is_sorted(const double *values, size_t n);
 MONOTONIC_ORDER_API size_t monotonic_order_unique_sorted(const double *sorted, size_t n, double *out);
 
+/* Multiword lexicographic argsort through the cache-aware two-level path.
+   Identical stable permutation to monotonic_order_lexargsort_u64; needs a
+   larger workspace of n_words*n elements (bucket-grouped copies of every
+   word). Dispatches itself: OpenMP-parallel flat when threads engage,
+   two-level for serial n >= 32768, flat otherwise or on allocation
+   failure. */
+MONOTONIC_ORDER_API int monotonic_order_lexargsort_two_level_u64(
+    const unsigned long long *words, size_t n_words, size_t n,
+    size_t *indices, size_t *workspace);
+
 /* Reports which argsort execution path monotonic_order_argsort_u64 will
    take for n elements: 0 = flat serial LSD, 1 = OpenMP-parallel LSD,
    2 = cache-aware two-level (MSD partition + per-bucket LSD). The choice
