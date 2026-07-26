@@ -788,6 +788,146 @@ class OrderIndex:
         """
         return self._sorted_values()[self.runs.boundaries[:-1]].copy()
 
+    def _single_clean_word(self, keys: object, operation: str) -> np.ndarray:
+        """Encode keys and require one exact word with no missing values."""
+        encoded = self.engine.encode(keys, nulls=self.nulls)
+        if (encoded.variable_width or encoded.word_count != 1 or
+                encoded.missing_count != 0):
+            raise TypeError(
+                f"{operation} supports single-word exact keys without "
+                "missing values (int64/uint64/finite float64/datetime); "
+                "rebuild with engine.index(...) for composite, string or "
+                "missing-bearing keys"
+            )
+        return encoded.words[0]
+
+    def _derived_plan(self, kernel: str, size: int, reason: str) -> OrderPlan:
+        plan = replace(
+            self.plan, operation="index", kernel=kernel, size=size,
+            output_bytes=size*np.dtype(np.uintp).itemsize,
+            workspace_bytes=0, reason=reason,
+        )
+        self.engine._publish_plan(plan)
+        return plan
+
+    @staticmethod
+    def _concatenate_payload(left: object, right: object, axis: int):
+        if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+            return np.concatenate([left, right], axis=axis)
+        if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+            raise TypeError(
+                "merged_with requires both payloads to be NumPy arrays or "
+                "both to be plain sequences"
+            )
+        return list(left) + list(right)
+
+    def merged_with(self, delta: object, *, keys: object | None = None,
+                    key: KeyFunction | None = None) -> "OrderIndex":
+        """Return a new exact index over this snapshot's payload plus ``delta``.
+
+        The delta is stable-argsorted alone (``O(D)``) and merged into the
+        retained order by position arithmetic (``O(N + D)``) — no radix
+        passes rerun over the original ``N`` elements. Neither this index
+        nor its payload is mutated; the result is an independent snapshot
+        whose permutation is bit-identical to a full rebuild of the
+        concatenated payload. Equal keys keep original elements first
+        (their payload positions precede the delta's), preserving
+        stability exactly.
+        """
+        engine = self.engine
+        delta_keys = engine._resolve_keys(delta, keys, key)
+        delta_size = _key_size(delta_keys)
+        if delta_size != Order._payload_size(delta, self.axis):
+            raise ValueError("payload length and key length differ")
+        old_word = self._single_clean_word(self.keys, "merged_with")
+        retained_delta = _snapshot_keys(delta_keys)
+        new_word = self._single_clean_word(retained_delta, "merged_with")
+        size = len(self)
+        if delta_size == 0:
+            plan = self._derived_plan(
+                "sorted-merge-index", size,
+                "empty delta: retained permutation reused verbatim")
+            return OrderIndex(engine, self.payload, self.keys,
+                              self.permutation.copy(), plan,
+                              axis=self.axis, nulls=self.nulls,
+                              level="permutation")
+        delta_permutation, _ = engine._argsort_core(
+            retained_delta, nulls=self.nulls, need_plan=False)
+        # Sorted keys come from the index's sorted-values cache (built once,
+        # then reused by every subsequent merge/between) and are re-encoded
+        # sequentially — much cheaper than the O(N) random gather
+        # word[permutation], which is what made a naive merge lose to the
+        # two-level rebuild it is supposed to beat.
+        old_sorted_values = self._sorted_values()
+        old_sorted = self._single_clean_word(old_sorted_values, "merged_with")
+        new_sorted_values = np.asarray(retained_delta)[delta_permutation]
+        new_sorted = new_word[delta_permutation]
+        old_positions = (np.arange(size, dtype=np.intp)
+                         + np.searchsorted(new_sorted, old_sorted, side="left"))
+        new_positions = (np.arange(delta_size, dtype=np.intp)
+                         + np.searchsorted(old_sorted, new_sorted, side="right"))
+        merged = np.empty(size + delta_size, dtype=self.permutation.dtype)
+        merged[old_positions] = self.permutation
+        merged[new_positions] = delta_permutation + self.permutation.dtype.type(size)
+        payload = self._concatenate_payload(self.payload, delta, self.axis)
+        merged_keys = np.concatenate([np.asarray(self.keys),
+                                      np.asarray(retained_delta)])
+        plan = self._derived_plan(
+            "sorted-merge-index", size + delta_size,
+            f"stable merge of {size} retained + {delta_size} delta keys "
+            "via two searchsorted position passes; O(N + D)")
+        result = OrderIndex(engine, payload, merged_keys, merged, plan,
+                            axis=self.axis, nulls=self.nulls,
+                            level="permutation")
+        # Hand the result its own sorted-values cache for free (both parts
+        # are already sorted; the position scatters are near-sequential),
+        # so chained incremental merges never pay the initial gather again.
+        merged_sorted = np.empty(size + delta_size,
+                                 dtype=np.asarray(old_sorted_values).dtype)
+        merged_sorted[old_positions] = old_sorted_values
+        merged_sorted[new_positions] = new_sorted_values
+        result._sorted_values_cache = merged_sorted
+        return result
+
+    def refresh(self, payload: object | None = None, *,
+                keys: object | None = None,
+                key: KeyFunction | None = None) -> "OrderIndex":
+        """Return a fresh exact index, reusing this permutation when valid.
+
+        Revalidates the retained permutation against the (possibly
+        modified) payload's keys in one ``O(N)`` pass using the full
+        stability rule — accepted only if every adjacent pair is strictly
+        increasing, or equal with ascending payload positions. A stable
+        order is unique, so a passing permutation IS the exact answer; any
+        failure (including a stale tie order that a plain sortedness check
+        would miss) falls back to a full rebuild. Size changes always
+        rebuild.
+        """
+        engine = self.engine
+        target = self.payload if payload is None else payload
+        materialized = engine._resolve_keys(target, keys, key)
+        try:
+            word = self._single_clean_word(materialized, "refresh")
+        except TypeError:
+            return engine.index(target, keys=materialized,
+                                nulls=self.nulls, axis=self.axis)
+        if word.size == len(self):
+            ordered = word[self.permutation]
+            strictly_less = ordered[:-1] < ordered[1:]
+            stable_ties = ((ordered[:-1] == ordered[1:])
+                           & (self.permutation[:-1] < self.permutation[1:]))
+            if bool(np.all(strictly_less | stable_ties)):
+                plan = self._derived_plan(
+                    "revalidated-permutation", word.size,
+                    "retained permutation revalidated in O(N) incl. the "
+                    "stability tie rule; reused without re-sorting")
+                return OrderIndex(engine, target, _snapshot_keys(materialized),
+                                  self.permutation.copy(), plan,
+                                  axis=self.axis, nulls=self.nulls,
+                                  level="permutation")
+        return engine.index(target, keys=materialized,
+                            nulls=self.nulls, axis=self.axis)
+
     def select(self, rank: int):
         """Return one exact zero-based order statistic."""
         size = len(self)

@@ -150,7 +150,11 @@ The full engine surface, beyond what the examples below show: `Order.argsort`/
 `.bytes`, `.morton_argsort`, `.hilbert_argsort`), and on an index:
 `OrderIndex.ordered`/`.select`/`.median`/`.minimum`/`.maximum`/`.top_k`/
 `.bottom_k`/`.between`/`.unique`/`.runs`/`.inverse_permutation`/
-`.storage_bytes`.
+`.storage_bytes`, plus the derived-snapshot builders `.merged_with(delta)`
+(stable O(N+D) merge of new rows — extracts keys only for the delta, so
+it beats a rebuild ~10x on payloads with Python key extraction) and
+`.refresh(payload)` (O(N) revalidation of the retained permutation with
+the full stability rule, falling back to a rebuild).
 Codecs: `AutoOrderCodec` (default), `MortonOrderCodec`, `HilbertOrderCodec`,
 or any `OrderCodec` subclass.
 

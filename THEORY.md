@@ -907,6 +907,30 @@ adds the cached sorted-key array `A` depends on) — every field is still
 computed and cached lazily on first access regardless of level, so `level`
 is a construction-time cost/eagerness knob, not a feature gate.
 
+**Derived snapshots.** Two operations produce a *new* index from an
+existing one without weakening the snapshot contract (both source and
+result stay immutable):
+
+- `merged_with(delta)`: for the concatenation `x ⧺ d`, the stable
+  permutation factors as a positional merge of the two stable orders —
+  original element `i` (ascending) lands at `i + |{d < x_i}|` and delta
+  element `j` at `j + |{x <= d_j}|`; the asymmetric tie sides encode
+  exactly "originals before equals", which is stability for concatenated
+  positions. Both position vectors come from one `searchsorted` each, so
+  the merge is `O(N + D)` with no radix pass over `N`. Keys are extracted
+  only for `d` — on payloads with Python-level key extraction this beats
+  re-indexing by roughly the extraction ratio `N/D`; on raw key arrays it
+  is measured ~parity with the two-level rebuild (the rebuild is
+  memory-bound at a similar pass count).
+- `refresh(x')`: `Pi` is reused for new data `x'` iff one `O(N)` pass
+  proves `kappa(x')[Pi_t] < kappa(x')[Pi_{t+1}]` or (equal and
+  `Pi_t < Pi_{t+1}`) for all `t`. Because the stable order is unique,
+  passing this predicate makes `Pi` *the* answer for `x'` — including tie
+  order, which a plain sortedness check cannot certify. Any failure
+  rebuilds; no partial-repair path exists (a stable repair would order
+  ties by stale-permutation position, silently violating the §11 test
+  laws).
+
 ### 12.5 Plan telemetry as an optional cost
 
 `OrderPlan` construction is `O(1)` but not free — a ~15-field frozen

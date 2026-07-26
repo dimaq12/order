@@ -204,26 +204,78 @@ backed, cached-vs-cached fairness intact.
 
 ### Phase 6 — precomputed-order features (design-gated, `1.2` candidate)
 
-The "reusable structure" directions discussed on top of `OrderIndex` —
-each needs a design note with complexity/ownership contract BEFORE
-implementation, because each extends the index's mutation/snapshot
-contract:
+The "reusable structure" directions on top of `OrderIndex`. Design gate
+passed 2026-07-26; the three designs and their verdicts:
 
-- [ ] **incremental index maintenance**: merge a sorted delta into an
-  existing index (O(N+Δ log Δ) vs full rebuild); requires an explicit
-  append/invalidate API decision — today's contract is deliberately
-  snapshot-only;
-- [ ] **stale-permutation reuse**: apply a previous permutation as a
-  near-sorted hint so the existing O(N) ascending fast path absorbs small
-  changes; must prove it can never silently produce a wrong order when the
-  "small change" assumption is false (fallback: full sort);
-- [ ] **partition/fitted-state reuse**: connect two-level MSD boundaries
-  with the fitted quantile model's plateaus (the `quantile_partition_sort`
-  lesson from `EPIC_ORDER_ENGINE.md` §12.6 applies — Python-level bucket
-  dispatch killed that prototype; any revival must be native).
+**A. Incremental index maintenance — `OrderIndex.merged_with(delta)` —
+APPROVED.** Design: never mutate — return a *new* `OrderIndex` over the
+concatenated payload, so both the source index and the result remain
+immutable exact snapshots (the snapshot contract is not weakened, it is
+applied twice). Algorithm: stable-argsort the delta alone (O(Δ) radix via
+the engine), then compute both sides' final positions with two
+vectorized `searchsorted` calls over the already-sorted encoded key
+words: original element `i` lands at `i + |{delta < old_i}|`
+(`side="left"`: ties keep original first), delta element `j` at
+`j + |{old <= new_j}|` (`side="right"`: ties after all equal originals —
+which is exactly stable order, since delta positions follow original
+positions in the concatenated payload). Total O(N + Δ), one scatter to
+build the merged permutation, no radix passes over the original N.
+Exactness argument: a merge of two exact stable sequences with the
+explicit tie rule above yields the unique stable order of the
+concatenation — verifiable in tests by demanding *bit-identical*
+permutations vs a full rebuild. Scope restriction (v1): single-word
+exact codecs with no missing values (int64/uint64/clean float64/
+datetime); composite, variable-width or missing-bearing keys raise
+`TypeError` directing to a rebuild — the honest boundary rather than a
+slow generic path.
 
-**Exit gate to even start:** a written design each, reviewed against the
-exactness model; features that weaken the snapshot contract don't ship.
+**B. Stale-permutation reuse — `OrderIndex.refresh(payload)` —
+APPROVED, in the reduced-and-provable form.** The tempting version
+("apply the old permutation, then cheaply fix small disorder") cannot
+pass the exactness gate: repairing with any stable method orders ties by
+*old-permutation* position, not original position, and a sortedness
+check cannot detect that — silent stability violation. The provable
+reduction: revalidate the old permutation against the new keys in one
+O(N) vectorized pass with the *full* stability rule — accept only if
+`key[perm[t]] < key[perm[t+1]]` OR (equal AND `perm[t] < perm[t+1]`) for
+every t. If it holds, the old permutation is exactly the stable answer
+(uniqueness of stable order) and is reused for the new snapshot at O(N)
+cost; otherwise fall back to a full rebuild. No intermediate "repair"
+path ships. Same single-word scope restriction as A; size change forces
+rebuild.
+
+**C. Partition/fitted-state reuse — REJECTED for 1.2.** The
+`quantile_partition_sort` lesson (EPIC_ORDER_ENGINE.md §12.6) stands:
+Python-level bucket dispatch loses ~2x to the direct kernel even after
+the 1.1 improvements (ORDER_ENGINE_RESULTS.md section J), and a native
+revival competes with the already-shipped two-level partition doing the
+same job distribution-agnostically. No design survives the "what does
+this beat that we already ship?" question today.
+
+Implementation checklist — DONE (2026-07-26, targeted at the next
+release):
+
+- [x] `OrderIndex.merged_with` + `OrderIndex.refresh` per designs A/B,
+  fresh indexes with auditable plans (`sorted-merge-index` /
+  `revalidated-permutation`); merge results carry a pre-built
+  sorted-values cache so chains never re-pay the initial gather;
+- [x] tests: bit-identical permutation vs full rebuild (duplicate-heavy,
+  empty delta, chained merges at 1M, list payloads, keys= delta
+  override); refresh hit / order-preserving-modification hit /
+  order-breaking rebuild / the tie-stability trap / size-change rebuild;
+  TypeError boundaries for composite and NaN-bearing keys;
+- [x] measured, honestly: refresh hit 3.4x vs rebuild at 1M; merge ~10x
+  vs rebuild on object payloads with Python key extraction (3.5 vs
+  34.6 ms at 200k+2k — extraction only touches the delta) but ~parity
+  (0.9x) on raw NumPy key arrays, where the two-level rebuild is already
+  memory-bound at a comparable pass count. The naive merge (random
+  gather word[permutation]) actually *lost* to the rebuild — fixed by
+  sourcing sorted keys from the index's sorted-values cache; the
+  remaining honest positioning is "merge is for extraction-heavy
+  payloads and cache-carrying chains, not a universal win";
+- [x] docs: README API list, THEORY §12.4 "Derived snapshots" (merge
+  position algebra + why no partial-repair refresh can exist), CHANGELOG
+  Unreleased section.
 
 ## 4. Risks
 

@@ -3,6 +3,37 @@
 All notable changes are documented here. The project follows semantic
 versioning.
 
+## Unreleased
+
+Precomputed-order features (EPIC_CACHE_AWARE_KERNELS.md phase 6; both
+return fresh immutable snapshots — the index snapshot contract is applied
+twice, never weakened):
+
+- add `OrderIndex.merged_with(delta)`: stable O(N+D) merge of new rows
+  into a derived index via two vectorized `searchsorted` position passes,
+  bit-identical to a full rebuild of the concatenated payload (tested,
+  including chained merges). Keys are extracted only for the delta, which
+  is the honest value proposition: **~10x faster than a rebuild on
+  payloads with Python key extraction** (3.5 vs 34.6 ms at 200k+2k
+  objects); on plain NumPy key arrays it is ~parity with the (now very
+  fast) two-level rebuild — measured and stated rather than implied
+  otherwise. The result inherits a pre-built sorted-values cache so merge
+  chains and `between()` never re-pay the initial gather. Single-word
+  exact keys without missing values; composite/string/NaN-bearing keys
+  raise `TypeError`;
+- add `OrderIndex.refresh(payload)`: O(N) revalidation of the retained
+  permutation against (possibly modified) data using the full stability
+  rule — strictly increasing, or equal with ascending payload positions;
+  a passing permutation is provably the unique stable answer and is
+  reused (3.4x faster than a rebuild at 1M), anything else — including
+  the sorted-but-stale-tie-order trap a plain sortedness check would
+  accept — rebuilds. The tempting "repair small disorder" variant was
+  rejected at the design gate: it cannot preserve tie stability
+  detectably;
+- partition/fitted-state reuse (the third phase-6 candidate) rejected for
+  now: nothing it would beat that the shipped two-level partition does
+  not already do distribution-agnostically.
+
 ## 1.1.0 — 2026-07-26
 
 Cache-aware two-level kernels (`EPIC_CACHE_AWARE_KERNELS.md`). Every

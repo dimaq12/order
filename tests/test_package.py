@@ -973,6 +973,76 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(np.array_equal(sorted_floats[:floats.size],
                                        np.sort(floats)))
 
+    def test_merged_with_is_bit_identical_to_full_rebuild(self):
+        base = self.rng.integers(0, 25, size=3000).astype(np.int64)
+        delta = self.rng.integers(0, 25, size=400).astype(np.int64)
+        index = order.index(base)
+        merged = index.merged_with(delta)
+        rebuilt = order.index(np.concatenate([base, delta]))
+        self.assertTrue(np.array_equal(merged.permutation,
+                                       rebuilt.permutation))
+        self.assertEqual(merged.plan.kernel, "sorted-merge-index")
+        self.assertEqual(merged.median(), rebuilt.median())
+        # source index untouched
+        self.assertEqual(len(index), base.size)
+        self.assertTrue(np.array_equal(index.ordered(), np.sort(base)))
+        # floats and list payloads
+        float_base = self.rng.standard_normal(1000)
+        float_delta = self.rng.standard_normal(90)
+        merged_floats = order.index(list(float_base)).merged_with(
+            list(float_delta), keys=np.asarray(float_delta))
+        # keys= applies to the delta only; base keys came from the payload
+        rebuilt_floats = order.index(
+            np.concatenate([float_base, float_delta]))
+        self.assertTrue(np.array_equal(merged_floats.permutation,
+                                       rebuilt_floats.permutation))
+        # empty delta reuses the permutation verbatim
+        empty = index.merged_with(np.empty(0, dtype=np.int64))
+        self.assertTrue(np.array_equal(empty.permutation, index.permutation))
+        # composite keys are out of scope, loudly
+        composite = order.index(
+            list("abcd"), keys=(np.array([1, 2, 1, 2], dtype=np.int64),
+                                np.array([1, 1, 2, 2], dtype=np.int64)))
+        with self.assertRaises(TypeError):
+            composite.merged_with(list("ef"))
+        # NaN-bearing keys are out of scope, loudly
+        with self.assertRaises(TypeError):
+            order.index(np.array([1.0, np.nan])).merged_with(
+                np.array([2.0]))
+
+    def test_refresh_reuses_valid_permutation_and_rebuilds_otherwise(self):
+        values = self.rng.integers(0, 40, size=2000).astype(np.int64)
+        index = order.index(values)
+        # unchanged payload: revalidation hit
+        refreshed = index.refresh()
+        self.assertEqual(refreshed.plan.kernel, "revalidated-permutation")
+        self.assertTrue(np.array_equal(refreshed.permutation,
+                                       index.permutation))
+        # order-preserving modification: still a hit
+        shifted = values*np.int64(2) + np.int64(5)
+        still_valid = index.refresh(shifted)
+        self.assertEqual(still_valid.plan.kernel, "revalidated-permutation")
+        self.assertTrue(np.array_equal(still_valid.ordered(),
+                                       np.sort(shifted)))
+        # order-breaking modification: rebuild, exact result
+        reversed_values = -values
+        rebuilt = index.refresh(reversed_values)
+        self.assertNotEqual(rebuilt.plan.kernel, "revalidated-permutation")
+        self.assertTrue(np.array_equal(
+            rebuilt.permutation, np.argsort(reversed_values, kind="stable")))
+        # tie-stability trap: keys become sorted-equal but the retained
+        # tie order is stale — a plain sortedness check would wrongly
+        # accept; the stability rule must force a rebuild.
+        trap_base = np.array([2, 1], dtype=np.int64)
+        trap_index = order.index(trap_base)
+        self.assertTrue(np.array_equal(trap_index.permutation, [1, 0]))
+        equalized = np.array([7, 7], dtype=np.int64)
+        trap_refreshed = trap_index.refresh(equalized)
+        self.assertTrue(np.array_equal(trap_refreshed.permutation, [0, 1]))
+        # size change always rebuilds
+        grown = index.refresh(np.concatenate([values, values[:5]]))
+        self.assertEqual(len(grown), values.size + 5)
+
     def test_apply_order_numpy_axis(self):
         payload = np.array([[30, 10, 20], [3, 1, 2]])
         permutation = order.argsort(np.array([3, 1, 2], dtype=np.int64))
