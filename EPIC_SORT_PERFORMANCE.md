@@ -492,3 +492,55 @@ everywhere" pending an explanation (or at minimum a bracketing) of the 3M
 dip and a `j`-selection rule (`j≈16` up to ~2M, `j≈17-18` above, on this
 machine; must be re-swept per target). The harness lives outside the repo
 per section 10's policy; regenerate it from the recipe above.
+
+## 12. Extension to the argsort kernel (2026-07-26) — the strongest result
+
+`monotonic_order_argsort_u64` (the kernel behind `Order.argsort`,
+`OrderIndex` construction, `top_k`/`bottom_k` candidate ordering and, in
+multiword form, `lexargsort`) has *worse* per-pass memory behavior than the
+value sort: it permutes an index array and reads `keys[src[i]]` through it
+— after the first pass `src` is scrambled, so every pass pays an indirect
+random **gather** over the whole key array *plus* the index **scatter**;
+two random streams per pass, ~24N bytes of randomly-touched working set.
+
+Prototype (`two_level_argsort.c`, same scratch policy): carry explicit
+`(key, index)` 16-byte pairs so the key travels with its index — the
+indirect gather disappears entirely; one stable MSD partition over the top
+`j` bits, per-bucket reduced LSD over the remaining `64-j` bits, stable
+insertion sort below 128. Verified two ways at every configuration: the
+permutation must be element-for-element identical to the production
+kernel's (both stable ⇒ unique answer) and to a labelled-qsort reference.
+
+| N | np.argsort stable | flat production argsort | two-level pairs (best j) | vs flat | vs np |
+|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | 66.93 ms | 14.85 ms | **7.59 ms (j=16)** | **2.0x** | 8.8x faster |
+| 2,000,000 | 142.86 ms | 31.32 ms | **16.26 ms (j=18)** | **1.9x** | 8.8x faster |
+| 3,000,000 | 224.94 ms | 56.27 ms | **30.39 ms (j=18)** | **1.9x** | 7.4x faster |
+| 5,000,000 | 405.69 ms | 233.08 ms | **53.83 ms (j=18)** | **4.3x** | 7.5x faster |
+| 10,000,000 | 945.82 ms | 581.11 ms | **116.27 ms (j=18)** | **5.0x** | 8.1x faster |
+
+Key observations:
+
+- **No crossover and no 3M dip at all**: the pairs variant beats the
+  production kernel at *every* measured N, ~2x below the cache cliff and
+  4.3-5x above it. Eliminating the indirect gather is worth so much that
+  the partition pass pays for itself even fully in-cache.
+- The flat kernel's cliff between 3M and 5M (56 → 233 ms for 1.67x the
+  input) is its ~120MB randomly-touched working set crossing this
+  machine's 128MB L3 — the two-level variant sails through the same
+  boundary smoothly (30 → 54 ms).
+- Against `np.argsort(kind="stable")` (mergesort) the prototype is a flat
+  ~7.4-8.8x faster at every N. The argsort/index side of this library was
+  already its strong suit vs NumPy; this widens it by another 2-5x.
+- Cost: the pairs layout uses more scratch memory (~48N bytes total in the
+  prototype vs ~24N flat; an integrated version can cap the per-bucket LSD
+  scratch at the largest bucket instead of N pairs, bringing it to ~32N+).
+- Stability is preserved by construction and was verified exactly, not
+  statistically: identical permutations to the production kernel on every
+  run, including duplicate keys introduced by the jitter distribution.
+
+Consequence: the integration case is now much stronger for the *argsort*
+kernel than for the value sort — bigger wins, no size regime where it
+loses, and it accelerates the operations the engine's differentiators are
+built on (`OrderIndex` construction, `top_k`, `lexargsort`). If only one
+kernel is ported first, port this one.
