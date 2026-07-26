@@ -84,7 +84,7 @@ all array operations (`sort`, `unique`, `top_k`, `bottom_k`, `count_between`,
 From the latest tagged release:
 
 ```bash
-python -m pip install "monotonic-order @ git+https://github.com/dimaq12/monotonic-order.git@v1.0.0"
+python -m pip install "monotonic-order @ git+https://github.com/dimaq12/monotonic-order.git@v1.1.0"
 ```
 
 For local development:

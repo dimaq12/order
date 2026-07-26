@@ -3,8 +3,10 @@
 **Target:** MonotonicOrder 1.1.0 (phases 1-5); phase 6 is design-gated and
 may move to 1.2.0.
 
-**Status:** planned, not started. Prototype evidence complete
-(`EPIC_SORT_PERFORMANCE.md` §8, §11, §12 — reproduced, verified, honest).
+**Status:** phases 1-5 COMPLETE — released as 1.1.0 (2026-07-26). Phase 6
+(precomputed-order features) remains design-gated for 1.2; the multiword
+`lexargsort` two-level port is the one deferred phase-1 item. Prototype
+evidence: `EPIC_SORT_PERFORMANCE.md` §8, §11, §12.
 
 **Primary objective:** integrate the validated two-level (MSD-then-LSD)
 technique into the shipped native kernels — argsort first, where it wins at

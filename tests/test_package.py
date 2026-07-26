@@ -38,7 +38,7 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(np.array_equal(actual[mask], expected[mask]))
 
     def test_public_api_and_version(self):
-        self.assertEqual(monotonic_order.__version__, "1.0.0")
+        self.assertEqual(monotonic_order.__version__, "1.1.0")
         self.assertIs(monotonic_order.is_sorted, MonotonicOrder.is_sorted)
         self.assertEqual(ideal_order.__version__, monotonic_order.__version__)
         self.assertIs(ideal_order.IdealOrder, MonotonicOrder)

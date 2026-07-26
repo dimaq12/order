@@ -3,6 +3,51 @@
 All notable changes are documented here. The project follows semantic
 versioning.
 
+## 1.1.0 — 2026-07-26
+
+Cache-aware two-level kernels (`EPIC_CACHE_AWARE_KERNELS.md`). Every
+result stays bit-identical to 1.0.0 — verified against independent stable
+references on adversarial shapes under ASAN/UBSAN — only speed changed.
+
+- **two-level stable argsort kernel**: `monotonic_order_argsort_u64` now
+  dispatches (serial, n >= 32768) to a stable MSD partition + per-bucket
+  reduced-LSD path that carries keys next to indices, eliminating the
+  flat kernel's per-pass indirect key gather. All O(N) state lives in the
+  caller's output/workspace buffers (SoA; 32-bit size_t platforms fall
+  back to flat). Kernel A/B vs 1.0.0: 2.5x at 1M, 6.8x at 10M
+  (duplicate-heavy); 3.5-5x faster than `np.argsort(kind="stable")`
+  through the Python path from 10k up. This is also every
+  `OrderIndex` construction;
+- **two-level float64 value sort**: same composition on the value kernel,
+  in the caller's out/workspace buffers; +16% at 100k to 2.4x at 10M over
+  the 1.0.0 kernel (raw kernel now at/ahead of `np.sort` at 10M; the
+  through-Python path still trails — honestly recorded in
+  ORDER_ENGINE_RESULTS.md section C);
+- the prototype's reproducible "~3M dip" was root-caused to per-call
+  buffer allocation (mmap/page faults), not the algorithm — which is
+  exactly why the integrated kernels allocate no O(N) state per call;
+- dispatch is auditable: new `monotonic_order_argsort_path()` export;
+  `OrderPlan.kernel` now reports `native-two-level-argsort` /
+  `native-parallel-lsd-u64` / `native-lsd-u64`. OpenMP builds keep the
+  parallel flat path first above 262,144 elements (measured 1.47x over
+  serial two-level at 1M this cycle); the multiword `lexargsort` kernel
+  is not yet ported and keeps its flat path;
+- add `OrderIndex.unique()` — exact distinct keys of an indexed snapshot
+  via run boundaries (the engine-composed complement to the kept
+  `MonotonicOrder.unique` static);
+- add `MONOTONIC_ORDER_NATIVE=1` opt-in for `-march=native` local source
+  builds (~10% measured kernel win; never used for distributed wheels);
+- benchmark program: new argsort size-scaling section C2 with
+  executed-kernel column, section filter CLI, retained/workspace-bytes
+  reporting; `ORDER_ENGINE_RESULTS.md` regenerated 2026-07-26 from a
+  default-build run (the shipped path) plus an OpenMP-build run for the
+  parallel sections, build stated per section;
+- THEORY.md §5.4a documents the two-level composition, its stability
+  induction and the exactness/dispatch contract;
+- direct contract tests for `OrderRuntime` kernel wrappers, `DriftReport`,
+  `RunMetadata.nbytes` and `ReferenceProfile.interval`; adversarial
+  two-level shape tests in both the C harness and the Python suite.
+
 ## 1.0.0 — 2026-07-26
 
 First stable release. `Order` is the sole documented runtime entry point; the
