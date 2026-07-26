@@ -5,8 +5,12 @@
 **Status:** Phase 1 (profiling) done. Phase 2 (theory + prototype of the
 cache-aware two-level hybrid from section 6's backlog) done and the
 prototype **validated with a real, substantial win — but only above a
-machine-dependent size threshold**; see section 9. Not yet integrated into
-`monotonic_order.c` (section 10, next step, not started).
+machine-dependent size threshold**; see section 9. **Independently
+reproduced from the section-10 recipe on 2026-07-26 (section 11), which
+also found a strictly better "reduced-pass" variant that wins at almost
+every N, not only above the crossover.** Not yet integrated into
+`monotonic_order.c` (section 10 checklist, pending an integration
+decision).
 
 **Primary objective:** understand *why* `Order`'s single-threaded exact
 `float64` radix sort is ~1.6-2.1x slower than `np.sort` at N=1,000,000
@@ -430,3 +434,61 @@ has no place in the shipped kernel). To regenerate:
    are both machine-cache-size-dependent, not universal constants; do not
    port this epic's specific `j`/`N` numbers to a different machine without
    re-sweeping.
+
+## 11. Reproduction and the reduced-pass improvement (2026-07-26)
+
+The prototype was regenerated from scratch following section 10 (flat
+baseline = the real production `monotonic_order_sort` compiled without
+OpenMP; every configuration verified byte-for-byte against the independent
+labelled-qsort reference before timing; median of 9). Two per-bucket
+variants were measured:
+
+- **faithful** — the full 5-pass LSD per bucket, as section 8 describes;
+- **reduced** (new) — the per-bucket LSD covers only the low `64-j` bits
+  still undetermined after the MSD partition (the top `j` bits are equal
+  within a bucket by construction, so the faithful variant's extra pass
+  work orders nothing). Typically one whole pass fewer plus a smaller
+  final pass. Exactness is unaffected — verified at every configuration.
+
+| N | np.sort | flat kernel | two-level faithful (best j) | two-level reduced (best j) | reduced vs flat | reduced vs np |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | 3.86 ms | 6.73 ms | 6.61 ms (j=16) | **5.64 ms (j=16)** | **+16%** | 1.46x slower |
+| 2,000,000 | 9.56 ms | 13.42 ms | 12.92 ms (j=16) | **11.06 ms (j=16)** | **+18%** | 1.16x slower |
+| 3,000,000 | 12.83 ms | 22.13 ms | 25.19 ms (j=17) | 22.69 ms (j=17) | −3% | 1.77x slower |
+| 5,000,000 | 30.39 ms | 53.23 ms | 46.16 ms (j=18) | **41.80 ms (j=17)** | **+21%** | 1.38x slower |
+| 8,000,000 | 52.95 ms | 107.46 ms | 77.84 ms (j=18) | **71.74 ms (j=18)** | **+33%** | 1.35x slower |
+| 10,000,000 | 70.45 ms | 143.3-153.6 ms | 102.00 ms (j=18) | **93.04 ms (j=18)** | **+35-39%** | 1.32x slower |
+
+What reproduced from section 8, and what changed:
+
+- **Reproduced:** correctness everywhere; the large-N win (+33-39% at
+  8-10M vs the recorded +42-44% — same regime, same shape, plausibly
+  machine variance); the headline "1.2-1.35x slower than NumPy at 10M,
+  down from ~2.1-2.4x" — this run landed at 1.32x, inside the recorded
+  bracket. Section 8's suspicious 5M flat outlier (69.5 ms) did not
+  reproduce (53.2 ms here, consistent), confirming its own low-confidence
+  footnote. j=10 under-partitions and j=20 over-partitions at 10M, exactly
+  as section 8 predicted for the extremes; j=16-18 is the plateau.
+- **Better than recorded:** the reduced variant beat the faithful variant
+  in every one of the 30+ measured configurations (4-12%), and it moves
+  the win region down the size axis: two-level was recorded as "never wins
+  below the crossover", but reduced wins at N=1M (+16%) and N=2M (+18%)
+  outright. The one reproducible exception is a narrow dip around N=3M
+  (−3%, reproduced across two independent runs) whose cause is not
+  established — it sits near where flat's 48MB working set approaches this
+  machine's L3 while the partition pass's own footprint peaks; treat the
+  dip as real on this machine and unexplained, not as noise.
+- **Caveat inherited from ORDER_ENGINE_RESULTS.md:** flat-kernel absolute
+  times still wobble run to run on this container (one 2M run measured
+  flat at 22.8 ms vs the stable ~13.4 ms; 10M flat spanned 143-154 ms
+  across runs). Within-run comparisons (flat and two-level timed seconds
+  apart in one process) were directionally consistent everywhere except
+  the 2M outlier run, which was re-measured.
+
+Consequence for section 9's recommendation: with the reduced variant the
+integration shape simplifies — it is no longer "flat below the crossover,
+hybrid above" with a threshold to calibrate, but "reduced two-level nearly
+everywhere" pending an explanation (or at minimum a bracketing) of the 3M
+dip and a `j`-selection rule (`j≈16` up to ~2M, `j≈17-18` above, on this
+machine; must be re-swept per target). The harness lives outside the repo
+per section 10's policy; regenerate it from the recipe above.
