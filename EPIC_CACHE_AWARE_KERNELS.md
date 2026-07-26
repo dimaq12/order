@@ -127,9 +127,12 @@ unnecessary, because the dip was diagnosed away first:
 **Exit-gate measurement (same-run interleaved A/B, old 1.0.0 kernel vs
 integrated, medians of 9):** 100k 0.82→0.69 ms (+16%), 1M 6.75→5.48 ms
 (+19%), 2.5M — the former dip floor — 17.43→15.79 ms (+9%), 4M
-34.79→23.93 ms (+31%), 10M 146.72→60.92 ms (**2.4x, now faster than
-np.sort's 70.45 ms at that size**). Wins at every measured N; the
-remaining np.sort gap is now confined to the mid-range (1M: 5.48 vs 3.86).
+34.79→23.93 ms (+31%), 10M 146.72→60.92 ms (2.4x). Wins over the old
+kernel at every measured N. (Correction, post-release decomposition: the
+60.9 ms figure is with pre-faulted buffers; fresh-vs-fresh against
+allocating `np.sort` is ~78 vs ~67 ms — still ~1.16x behind at 10M, an
+initial "faster than np.sort" reading here was withdrawn. The vs-np gap
+is real at every N, smallest at 10M.)
 
 ### Phase 3 — debt tail cleanup (`1.1`)
 
@@ -174,10 +177,11 @@ Known tails from the 1.0.0 release audit and the §6 backlog:
   §5.4a (two-level composition: recursion, stability induction, the
   indirect-gather and allocation lessons);
 - [x] honest new caveats recorded: through-Python `Order.sort` still
-  trails `np.sort` (1.26x at 10M; the raw kernel is at/ahead — the rest
-  is result-array allocation in the Python layer, noted as future work),
-  and the flat multiword lexargsort is now slower than single-word Morton
-  argsort at 500k pending its own two-level port.
+  trails `np.sort` (~1.16x at 10M on the fair fresh-vs-fresh
+  decomposition — an initial "kernel at/ahead" claim mixed pre-faulted
+  and allocating conditions and was withdrawn), and the flat multiword
+  lexargsort is now slower than single-word Morton argsort at 500k
+  pending its own two-level port.
 
 **Exit gate: met** — two-run-consistent with builds stated, README claims
 backed, cached-vs-cached fairness intact.

@@ -87,14 +87,14 @@ Two readings, both true:
 
 1. Through the Python path, `Order.sort` remains behind `np.sort` at
    every size, by a shrinking margin (12x at 1k, 1.26x at 10M).
-2. At the **raw kernel** level the picture at 10M is different: a
-   same-run interleaved A/B of `monotonic_order_sort` old-vs-new measured
-   146.7 → 60.9 ms (2.4x), which is *ahead* of the same machine's
-   in-process `np.sort` (67-70 ms at 10M). The ~23 ms gap between kernel
-   and Python-path timings at 10M is dominated by allocating the fresh
-   80 MB result array every call — a Python-layer cost `np.sort` pays
-   more cheaply inside NumPy. Closing that layer gap is future work, not
-   claimed here.
+2. At the **raw kernel** level the 10M story: a same-run interleaved A/B
+   of `monotonic_order_sort` old-vs-new measured 146.7 → 60.9 ms (2.4x)
+   with pre-faulted buffers. The fair fresh-vs-fresh comparison (each
+   side allocating its result array, as real calls do) is ~78 ms vs
+   `np.sort`'s ~67 ms — still ~1.16x behind, not ahead; result-array
+   page faults cost ~13 ms either way and the residual Python overhead
+   is ~5 ms. (A prior revision of this note compared the pre-faulted
+   kernel against allocating `np.sort` and overclaimed — withdrawn.)
 
 ## C2. Size scaling, int64 stable argsort (default build)
 
@@ -296,7 +296,7 @@ amortization structure (section H).
 | Question | Answer |
 |---|---|
 | Is stable argsort faster than NumPy's stable argsort? | **Yes, 3.5-5x from 10k up** in the shipped default build (section C2) — the two-level kernel widened an existing win. This is the library's headline path: it also builds every `OrderIndex`. |
-| Is `Order.sort` faster than `np.sort`? | **Not through the Python path** — 1.26-1.8x behind from 1M to 10M (section C), though the margin shrank substantially (the raw 10M kernel is now at/ahead of `np.sort`; the remaining gap at 10M is mostly result-array allocation in the Python layer). Honest answer unchanged in kind since 1.0.0, improved in degree. |
+| Is `Order.sort` faster than `np.sort`? | **No** — 1.16-1.8x behind from 1M to 10M (section C), though the margin shrank substantially vs 1.0.0's 2.2x at 10M. Post-release decomposition: at 10M the kernel with pre-faulted buffers measures 60-65 ms, but the honest fresh-result-vs-fresh-result comparison (both sides allocate their output, as real calls do) is ~78 ms vs `np.sort`'s ~67 ms — an earlier note here claiming the raw kernel was "at/ahead" mixed those two conditions and is withdrawn. |
 | Did the two-level kernels change any result? | **No** — bit-identical to the flat kernels by construction and by test (adversarial shapes, ASAN/UBSAN, C and Python suites). Speed only. |
 | Does OpenMP parallelism beat the serial two-level kernel? | **At 1M duplicate-heavy argsort, yes (1.47x, section L) in this run** — hence parallel-first dispatch in OpenMP builds. With the standing caveat that parallel timings on this machine are not reproducible run to run (section B history). |
 | Does fitted planning help? | **Yes, reliably** — 2.3x (atom) / 1.4x (interval) on select, not parallel, always exact (section J). |

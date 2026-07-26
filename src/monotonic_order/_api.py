@@ -145,11 +145,13 @@ def _field_words(keys: object, *, descending: bool, nulls: str) -> list[np.ndarr
         if nulls == "error" and np.any(missing):
             raise ValueError("keys contain NaN while nulls='error'")
         bits = contiguous.view(np.uint64)
-        sign = (bits & np.uint64(1 << 63)) != 0
-        encoded = np.where(sign, np.bitwise_not(bits),
-                           np.bitwise_xor(bits, np.uint64(1 << 63))).astype(np.uint64)
+        # Total-order key: bits ^ sign for non-negatives, ~bits (== bits ^
+        # ~0) for negatives — two vector passes and no astype copy.
+        encoded = np.where(bits >> np.uint64(63),
+                           np.uint64(0xFFFFFFFFFFFFFFFF), np.uint64(1 << 63))
+        np.bitwise_xor(bits, encoded, out=encoded)
         if descending:
-            encoded = np.bitwise_not(encoded)
+            np.bitwise_not(encoded, out=encoded)
         if np.any(missing):
             encoded[missing] = 0
             return [_null_word(missing, nulls), np.ascontiguousarray(encoded)]

@@ -20,8 +20,8 @@ references on adversarial shapes under ASAN/UBSAN — only speed changed.
   `OrderIndex` construction;
 - **two-level float64 value sort**: same composition on the value kernel,
   in the caller's out/workspace buffers; +16% at 100k to 2.4x at 10M over
-  the 1.0.0 kernel (raw kernel now at/ahead of `np.sort` at 10M; the
-  through-Python path still trails — honestly recorded in
+  the 1.0.0 kernel (still behind `np.sort` on the honest fresh-vs-fresh
+  comparison — ~1.16x at 10M, down from 2.2x — recorded in
   ORDER_ENGINE_RESULTS.md section C);
 - the prototype's reproducible "~3M dip" was root-caused to per-call
   buffer allocation (mmap/page faults), not the algorithm — which is
@@ -46,7 +46,14 @@ references on adversarial shapes under ASAN/UBSAN — only speed changed.
   induction and the exactness/dispatch contract;
 - direct contract tests for `OrderRuntime` kernel wrappers, `DriftReport`,
   `RunMetadata.nbytes` and `ReferenceProfile.interval`; adversarial
-  two-level shape tests in both the C harness and the Python suite.
+  two-level shape tests in both the C harness and the Python suite;
+- **float64 key encoding 42% faster** (two vector passes, no `astype`
+  copy — was `where(...).astype` at ~4 passes): at 10M this was 111 ms,
+  nearly the cost of the sort kernel itself, now 64 ms; benefits every
+  float64 argsort/index/encode call. Runtime pooling of transient encode
+  buffers was considered and rejected: it would alias pooled memory into
+  the public `EncodedKeys` value object for a measured ~6% end-to-end
+  gain — not worth the ownership-contract risk.
 
 ## 1.0.0 — 2026-07-26
 
