@@ -3,21 +3,20 @@ include LICENSE
 include CHANGELOG.md
 include CONTRIBUTING.md
 include SECURITY.md
+include MIGRATION.md
 include THEORY.md
+include ORDER_ENGINE_RESULTS.md
 include EPIC_MONOTONIC_KEYS.md
-include ARGSORT_RESULTS.md
-include LEXARGSORT_RESULTS.md
+include EPIC_ORDER_ENGINE.md
+include EPIC_SORT_PERFORMANCE.md
+include EPIC_CACHE_AWARE_KERNELS.md
 include monotonic_order.c
 include monotonic_order.h
 include ideal_order.h
+include Makefile
+include benchmark_engine.py
+include test_core.c
+include test_monotonic_order.py
 recursive-include src/monotonic_order *.c *.py py.typed
 recursive-include src/ideal_order *.py
 recursive-include tests *.py
-include benchmark_argsort.py
-include benchmark_lexargsort.py
-include benchmark_strings.py
-include STRING_RESULTS.md
-include benchmark_spatial.py
-include SPATIAL_RESULTS.md
-include benchmark_hilbert.py
-include HILBERT_RESULTS.md
