@@ -50,6 +50,8 @@ _LIB.monotonic_order_unique_sorted.argtypes = [_F64_1D, ct.c_size_t, _F64_1D]
 _LIB.monotonic_order_unique_sorted.restype = ct.c_size_t
 _LIB.monotonic_order_argsort_u64.argtypes = [_U64_1D, ct.c_size_t, _UINTP_1D, _UINTP_1D]
 _LIB.monotonic_order_argsort_u64.restype = ct.c_int
+_LIB.monotonic_order_argsort_path.argtypes = [ct.c_size_t]
+_LIB.monotonic_order_argsort_path.restype = ct.c_int
 _LIB.monotonic_order_lexargsort_u64.argtypes = [
     _U64_1D, ct.c_size_t, ct.c_size_t, _UINTP_1D, _UINTP_1D,
 ]
@@ -191,6 +193,11 @@ def _field_words(keys: object, *, descending: bool, nulls: str) -> list[np.ndarr
 
     raise TypeError("unsupported key dtype; use uint64, int64, float64, datetime64, "
                     "timedelta64, or UUID")
+
+
+def _argsort_path(size: int) -> int:
+    """0 = flat serial LSD, 1 = OpenMP-parallel LSD, 2 = two-level."""
+    return int(_LIB.monotonic_order_argsort_path(size))
 
 
 def _native_lexargsort_into(words: list[np.ndarray], indices: np.ndarray,

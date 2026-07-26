@@ -49,24 +49,49 @@ kernel) `lexargsort`. This is why phase 1 is argsort, not sort.
 
 ## 3. Delivery phases
 
-### Phase 1 — two-level argsort kernel (`1.1`)
+### Phase 1 — two-level argsort kernel (`1.1`) — DONE except lexargsort
 
-- [ ] port the pairs-based two-level argsort into `monotonic_order.c` as an
-  internal static path of `monotonic_order_argsort_u64` (and evaluate the
-  multiword `lexargsort_u64` analogue; if nontrivial, it may ship in a
-  later phase with its own measurement);
-- [ ] runtime `j` selection: derive from detected cache size, sweep-verify
-  on this machine that the derived value lands on the measured j=16-18
-  plateau; conservative fallback constant when detection fails;
-- [ ] scratch capped at largest-bucket size; allocation failure falls back
-  to the flat path (never an error the caller sees);
-- [ ] explicit OpenMP dispatch rule per §2, measured;
-- [ ] test laws: bit-identical permutation flat vs two-level on random,
-  duplicate-heavy (incl. all-equal), single-bucket-concentrated, ascending,
-  descending and NaN-bearing inputs; property tests extended; `make asan`,
-  `make asan-python`, `make asan-python-openmp` all clean;
-- [ ] `OrderPlan.kernel` reports the chosen path (`native-two-level-argsort`
-  vs `native-lsd-u64`) so the choice is auditable from Python.
+- [x] port the pairs-based two-level argsort into `monotonic_order.c` as an
+  internal static path of `monotonic_order_argsort_u64`. Integration is
+  *faster than the prototype*: the ascending prescan now early-breaks and
+  the identity `indices[i]=i` initialization is skipped on the two-level
+  path (it writes indices itself). Measured (integrated kernel vs the
+  1.0.0 flat kernel, standalone harness, medians of 7-9):
+  concentrated keys 1M 14.85→5.81 ms (2.6x), 10M 581→115.5 ms (5.0x);
+  full-range uniform keys (worst case for the partition: all buckets tiny)
+  1M 14.80→9.18 ms (1.6x), 10M 547→162 ms (3.4x);
+- [ ] multiword `lexargsort_u64` analogue — deferred, needs its own
+  prototype + measurement (tracked for a later phase);
+- [x] `j` selection: `floor(log2 n) - 3` clamped to [8, 18] — sweep-verified
+  against the measured optimum at every N from 100k to 10M on both key
+  shapes (the earlier [.,19] clamp lost 14% at 10M uniform; 18 is the
+  plateau top on both shapes). Size-based rather than cache-probing; the
+  cache-size derivation was dropped as over-engineering relative to the
+  evidence — revisit only if a target machine shows the plateau moving;
+- [x] engagement threshold `n >= 32768`, evidence-based: at 10k two-level
+  loses, at 30k parity, at 50k+ it wins (+23% at 50k, +37% at 100k);
+- [x] scratch capped at largest-bucket size; any allocation failure falls
+  back to the flat path silently. Transient pair buffers are allocated per
+  call — their cost is included in every measured win; grow-only reuse is
+  a possible later refinement;
+- [x] OpenMP dispatch rule: parallel flat above 262144 when threads exist
+  (unchanged), two-level serial otherwise (incl. the 32768..262143 window
+  in OpenMP builds, and everywhere >= 32768 in the shipped default build);
+- [x] test laws: C harness (`test_core.c`) adversarial shapes — all-equal,
+  one-hot-MSD-bucket, heavy duplicates, strict descending at n=40000 —
+  against the independent labelled-qsort reference (a stable sort's answer
+  is unique, so reference equality IS flat-path bit-identity); Python
+  tests for the same shapes plus NaN-bearing floats vs NumPy stable;
+  `make asan`, `asan-python`, `asan-python-openmp` all clean;
+- [x] `OrderPlan.kernel` reports the executed path via the exported
+  `monotonic_order_argsort_path()`: `native-two-level-argsort` /
+  `native-parallel-lsd-u64` / `native-lsd-u64`.
+
+**Exit-gate measurement (through the real Python path, int64 uniform):**
+`Order.argsort` 100k: 1.57 ms, 1M: ~18 ms, 10M: ~207 ms — 3.2-4x faster
+than `np.argsort(kind="stable")` at every size, `OrderIndex` construction
+tracks the same numbers. Note for phase 4: at 1M the Python layer adds
+~8 ms over the ~9 ms raw kernel — worth a look during re-measurement.
 
 **Exit gate:** all suites green incl. sanitizers; measured end-to-end
 `Order.argsort`/`Order.index` improvement through the real Python path (not

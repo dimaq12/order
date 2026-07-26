@@ -417,6 +417,126 @@ size_t monotonic_order_unique_sorted(const double *sorted, size_t n, double *out
     return written;
 }
 
+/* Cache-aware two-level argsort (EPIC_CACHE_AWARE_KERNELS.md phase 1).
+   The flat index-permuting radix pays an indirect random gather
+   keys[src[i]] per element per pass on top of the index scatter; carrying
+   explicit (key, index) pairs through one stable MSD partition and then a
+   short per-bucket LSD removes that gather entirely. Transient pair
+   buffers are allocated per call (their cost is included in every
+   measured win); any allocation failure falls back to the flat path. */
+#define TWO_LEVEL_MIN_N 32768u
+#define INSERTION_CUTOFF 128u
+
+#ifdef _OPENMP
+static int radix_parallel_threads(size_t n);
+#endif
+
+typedef struct { uint64_t key; size_t index; } ArgsortPair;
+
+static unsigned two_level_partition_bits(size_t n) {
+    unsigned bits = 0u;
+    while ((n >> bits) > 1u) ++bits; /* floor(log2 n) */
+    bits = bits > 3u ? bits - 3u : 1u;
+    if (bits < 8u) bits = 8u;
+    if (bits > 18u) bits = 18u; /* measured plateau top on both key shapes */
+    return bits;
+}
+
+static void insertion_sort_pairs(ArgsortPair *pairs, size_t n) {
+    for (size_t i = 1u; i < n; ++i) {
+        const ArgsortPair pair = pairs[i];
+        size_t j = i;
+        while (j > 0u && pairs[j - 1u].key > pair.key) {
+            pairs[j] = pairs[j - 1u];
+            --j;
+        }
+        pairs[j] = pair;
+    }
+}
+
+/* Stable LSD over the low bit_count bits of pairs[0..n), using scratch. */
+static void lsd_radix_pairs(ArgsortPair *pairs, size_t n, ArgsortPair *scratch,
+                            unsigned bit_count) {
+    size_t counts[RADIX_SIZE];
+    const unsigned passes = (bit_count + RADIX_BITS - 1u) / RADIX_BITS;
+    ArgsortPair *src = pairs;
+    ArgsortPair *dst = scratch;
+    for (unsigned pass = 0u; pass < passes; ++pass) {
+        const unsigned shift = pass * RADIX_BITS;
+        const unsigned remaining = bit_count - shift;
+        const size_t buckets = remaining < RADIX_BITS
+                                 ? ((size_t)1u << remaining) : (size_t)RADIX_SIZE;
+        const uint64_t mask = (uint64_t)(buckets - 1u);
+        memset(counts, 0, buckets * sizeof(size_t));
+        for (size_t i = 0u; i < n; ++i)
+            ++counts[(size_t)((src[i].key >> shift) & mask)];
+        size_t offset = 0u;
+        for (size_t bucket = 0u; bucket < buckets; ++bucket) {
+            const size_t count = counts[bucket];
+            counts[bucket] = offset;
+            offset += count;
+        }
+        for (size_t i = 0u; i < n; ++i)
+            dst[counts[(size_t)((src[i].key >> shift) & mask)]++] = src[i];
+        ArgsortPair *swap = src; src = dst; dst = swap;
+    }
+    if (src != pairs) memcpy(pairs, src, n * sizeof(ArgsortPair));
+}
+
+static int radix_argsort_two_level(const uint64_t *keys, size_t n,
+                                   size_t *indices) {
+    const unsigned top_bits = two_level_partition_bits(n);
+    const unsigned shift = 64u - top_bits;
+    const size_t bucket_count = (size_t)1u << top_bits;
+    ArgsortPair *bucketed = (ArgsortPair *)malloc(n * sizeof(ArgsortPair));
+    size_t *offsets = (size_t *)calloc(bucket_count + 1u, sizeof(size_t));
+    if (bucketed == NULL || offsets == NULL) {
+        free(bucketed);
+        free(offsets);
+        return 0;
+    }
+    for (size_t i = 0u; i < n; ++i) ++offsets[(size_t)(keys[i] >> shift) + 1u];
+    size_t largest = 0u;
+    for (size_t b = 0u; b < bucket_count; ++b) {
+        if (offsets[b + 1u] > largest) largest = offsets[b + 1u];
+        offsets[b + 1u] += offsets[b];
+    }
+    ArgsortPair *scratch = largest >= INSERTION_CUTOFF
+        ? (ArgsortPair *)malloc(largest * sizeof(ArgsortPair)) : NULL;
+    size_t *cursor = (size_t *)malloc(bucket_count * sizeof(size_t));
+    if ((largest >= INSERTION_CUTOFF && scratch == NULL) || cursor == NULL) {
+        free(bucketed); free(offsets); free(scratch); free(cursor);
+        return 0;
+    }
+    memcpy(cursor, offsets, bucket_count * sizeof(size_t));
+    for (size_t i = 0u; i < n; ++i) {
+        const size_t slot = cursor[(size_t)(keys[i] >> shift)]++;
+        bucketed[slot].key = keys[i];
+        bucketed[slot].index = i;
+    }
+    for (size_t b = 0u; b < bucket_count; ++b) {
+        const size_t begin = offsets[b];
+        const size_t size = offsets[b + 1u] - begin;
+        if (size < 2u) continue;
+        if (size < INSERTION_CUTOFF) {
+            insertion_sort_pairs(bucketed + begin, size);
+        } else {
+            lsd_radix_pairs(bucketed + begin, size, scratch, shift);
+        }
+    }
+    for (size_t i = 0u; i < n; ++i) indices[i] = bucketed[i].index;
+    free(bucketed); free(offsets); free(scratch); free(cursor);
+    return 1;
+}
+
+int monotonic_order_argsort_path(size_t n) {
+#ifdef _OPENMP
+    if (n >= 262144u && radix_parallel_threads(n) != 0) return 1;
+#endif
+    if (n >= TWO_LEVEL_MIN_N) return 2;
+    return 0;
+}
+
 static void radix_argsort_word(const uint64_t *keys, size_t n,
                                size_t **source, size_t **destination) {
     size_t *src = *source;
@@ -541,22 +661,33 @@ int monotonic_order_argsort_u64(const unsigned long long *raw_keys, size_t n,
     if (n == 0u) return 1;
 
     int ascending = 1;
-    for (size_t i = 0u; i < n; ++i) {
-        indices[i] = i;
-        if (i != 0u && keys[i] < keys[i - 1u]) ascending = 0;
+    for (size_t i = 1u; i < n; ++i) {
+        if (keys[i] < keys[i - 1u]) { ascending = 0; break; }
     }
-    if (ascending) return 1;
+    if (ascending) {
+        for (size_t i = 0u; i < n; ++i) indices[i] = i;
+        return 1;
+    }
 
-    size_t *src = indices;
-    size_t *dst = workspace;
+    /* Two-level writes indices itself; only the flat/parallel permuting
+       paths need the identity initialization. */
 #ifdef _OPENMP
     const int threads = radix_parallel_threads(n);
     if (threads != 0) {
+        size_t *src = indices;
+        size_t *dst = workspace;
+        for (size_t i = 0u; i < n; ++i) indices[i] = i;
         radix_argsort_word_parallel(keys, n, &src, &dst, threads);
         if (src != indices) memcpy(indices, src, n * sizeof(size_t));
         return 1;
     }
 #endif
+    if (n >= TWO_LEVEL_MIN_N && radix_argsort_two_level(keys, n, indices)) {
+        return 1;
+    }
+    size_t *src = indices;
+    size_t *dst = workspace;
+    for (size_t i = 0u; i < n; ++i) indices[i] = i;
     radix_argsort_word(keys, n, &src, &dst);
     if (src != indices) memcpy(indices, src, n * sizeof(size_t));
     return 1;

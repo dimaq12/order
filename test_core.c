@@ -70,8 +70,44 @@ static void test_large_scale_parallel_argsort_matches_reference(void) {
     free(keys); free(words); free(permutation); free(workspace); free(expected);
 }
 
+/* The cache-aware two-level argsort engages at n >= 32768 (serial builds
+   and, in OpenMP builds, the 32768..262143 window). A stable sort has a
+   unique correct permutation, so reference equality on every adversarial
+   shape IS bit-identity with the flat path. Shapes stress the MSD
+   partition: all-equal keys (one bucket holds everything), keys sharing
+   the top bits (one hot bucket), heavy duplicates, and strict descending. */
+static void test_two_level_argsort_adversarial_shapes(void) {
+    const size_t n = 40000u;
+    unsigned long long *keys = (unsigned long long *)malloc(n * sizeof(*keys));
+    size_t *permutation = (size_t *)malloc(n * sizeof(*permutation));
+    size_t *workspace = (size_t *)malloc(n * sizeof(*workspace));
+    size_t *expected = (size_t *)malloc(n * sizeof(*expected));
+    assert(keys && permutation && workspace && expected);
+    assert(monotonic_order_argsort_path(n) != 0); /* not the flat path */
+    assert(monotonic_order_argsort_path(1000u) == 0);
+
+    unsigned long long state = 0x243F6A8885A308D3ULL;
+    for (int shape = 0; shape < 4; ++shape) {
+        for (size_t i = 0; i < n; ++i) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            switch (shape) {
+            case 0: keys[i] = 42u; break;                       /* all equal */
+            case 1: keys[i] = 0xFFFF000000000000ULL |
+                              ((state >> 33) & 0xFFFFFULL); break; /* one hot MSD bucket */
+            case 2: keys[i] = (state >> 33) % 13u; break;       /* heavy duplicates */
+            default: keys[i] = (unsigned long long)(n - i); break; /* descending */
+            }
+        }
+        assert(monotonic_order_argsort_u64(keys, n, permutation, workspace));
+        reference_stable_argsort(keys, n, expected);
+        assert(memcmp(permutation, expected, n * sizeof(size_t)) == 0);
+    }
+    free(keys); free(permutation); free(workspace); free(expected);
+}
+
 int main(void) {
     test_large_scale_parallel_argsort_matches_reference();
+    test_two_level_argsort_adversarial_shapes();
     const size_t n = 10000u;
     double *x = malloc(n * sizeof(double));
     double *out = malloc(n * sizeof(double));

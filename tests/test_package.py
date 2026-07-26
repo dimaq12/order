@@ -829,6 +829,46 @@ class PackageTests(unittest.TestCase):
         expected = np.lexsort((minor, values))
         self.assertTrue(np.array_equal(composite, expected))
 
+    def test_two_level_argsort_adversarial_shapes_match_stable_reference(self):
+        # n >= 32768 engages the cache-aware two-level argsort path (below
+        # the 262144 OpenMP threshold, so this exercises it in every build).
+        # Shapes chosen to stress the MSD partition: heavy duplicates,
+        # all-equal keys, keys concentrated into one MSD bucket, and the
+        # ascending early-return.
+        n = 40_000
+        shapes = {
+            "duplicate-heavy": self.rng.integers(0, 13, size=n).astype(np.int64),
+            "all-equal": np.full(n, 7, dtype=np.int64),
+            "single-msd-bucket": (self.rng.integers(0, 1 << 20, size=n)
+                                  .astype(np.int64) + (1 << 40)),
+            "uniform": self.rng.integers(-(1 << 62), 1 << 62, size=n,
+                                         dtype=np.int64),
+            "descending": np.arange(n, 0, -1, dtype=np.int64),
+            "floats-with-nan": np.where(
+                self.rng.random(n) < 0.01, np.nan, self.rng.standard_normal(n)),
+        }
+        for label, values in shapes.items():
+            permutation = order.argsort(values)
+            expected = np.argsort(values, kind="stable")
+            self.assertTrue(np.array_equal(permutation, expected),
+                            f"two-level argsort diverged on {label}")
+        ascending = np.arange(n, dtype=np.int64)
+        self.assertTrue(np.array_equal(order.argsort(ascending),
+                                       np.arange(n, dtype=np.intp)))
+
+    def test_argsort_plan_reports_two_level_path(self):
+        engine = Order()
+        small = engine.explain(np.arange(1_000, dtype=np.int64))
+        self.assertEqual(small.kernel, "native-lsd-u64")
+        large = engine.explain(np.arange(40_000, dtype=np.int64))
+        self.assertEqual(large.kernel, "native-two-level-argsort")
+        values = self.rng.integers(0, 97, size=40_000).astype(np.int64)
+        engine.argsort(values)
+        self.assertEqual(engine.last_plan.kernel, "native-two-level-argsort")
+        self.assertTrue(engine.last_plan.stable)
+        self.assertTrue(engine.last_plan.exact)
+        engine.close()
+
     def test_apply_order_numpy_axis(self):
         payload = np.array([[30, 10, 20], [3, 1, 2]])
         permutation = order.argsort(np.array([3, 1, 2], dtype=np.int64))

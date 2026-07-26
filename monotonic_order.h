@@ -42,6 +42,12 @@ MONOTONIC_ORDER_API int monotonic_order_sort(const double *values, size_t n, dou
 MONOTONIC_ORDER_API int monotonic_order_is_sorted(const double *values, size_t n);
 MONOTONIC_ORDER_API size_t monotonic_order_unique_sorted(const double *sorted, size_t n, double *out);
 
+/* Reports which argsort execution path monotonic_order_argsort_u64 will
+   take for n elements: 0 = flat serial LSD, 1 = OpenMP-parallel LSD,
+   2 = cache-aware two-level (MSD partition + per-bucket LSD). The choice
+   affects speed only; all paths produce the identical stable permutation. */
+MONOTONIC_ORDER_API int monotonic_order_argsort_path(size_t n);
+
 /* Stable permutation that orders arbitrary unsigned 64-bit monotonic keys. */
 MONOTONIC_ORDER_API int monotonic_order_argsort_u64(const unsigned long long *keys, size_t n,
                                              size_t *indices, size_t *workspace);

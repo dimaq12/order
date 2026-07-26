@@ -10,6 +10,7 @@ import numpy as np
 
 from ._api import (
     MonotonicOrder,
+    _argsort_path,
     _field_options,
     _field_words,
     _native_float_sort_into,
@@ -1112,8 +1113,17 @@ class Order:
             reason = "variable-width lexicographic keys require byte-segment radix"
             workspace = index_bytes
         elif encoded.word_count == 1:
-            kernel = "native-lsd-u64"
-            reason = "one monotonic uint64 word uses five stable radix passes"
+            path = _argsort_path(encoded.size)
+            if path == 2:
+                kernel = "native-two-level-argsort"
+                reason = ("one monotonic uint64 word uses a stable MSD partition "
+                          "plus short per-bucket LSD passes (cache-aware path)")
+            elif path == 1:
+                kernel = "native-parallel-lsd-u64"
+                reason = "one monotonic uint64 word uses OpenMP-parallel stable radix passes"
+            else:
+                kernel = "native-lsd-u64"
+                reason = "one monotonic uint64 word uses five stable radix passes"
             workspace = index_bytes
         else:
             kernel = "native-lsd-multiword"
