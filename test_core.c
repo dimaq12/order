@@ -105,7 +105,39 @@ static void test_two_level_argsort_adversarial_shapes(void) {
     free(keys); free(permutation); free(workspace); free(expected);
 }
 
+static int compare_double_value(const void *a, const void *b) {
+    const double da = *(const double *)a, db = *(const double *)b;
+    return da < db ? -1 : (da > db ? 1 : 0);
+}
+
+/* Two-level float64 sort (n >= 32768, non-NaN serial path) against qsort. */
+static void test_two_level_value_sort_matches_reference(void) {
+    const size_t n = 40000u;
+    double *values = (double *)malloc(n * sizeof(double));
+    double *out = (double *)malloc(n * sizeof(double));
+    double *workspace = (double *)malloc(n * sizeof(double));
+    double *expected = (double *)malloc(n * sizeof(double));
+    assert(values && out && workspace && expected);
+    unsigned long long state = 0x452821E638D01377ULL;
+    for (int shape = 0; shape < 3; ++shape) {
+        for (size_t i = 0; i < n; ++i) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            switch (shape) {
+            case 0: values[i] = (double)((state >> 33) % 13u) + 0.5; break;
+            case 1: values[i] = 1e300 + (double)(state >> 40); break;
+            default: values[i] = (double)(state >> 33) * 1e-6 - 1000.0; break;
+            }
+        }
+        memcpy(expected, values, n * sizeof(double));
+        qsort(expected, n, sizeof(double), compare_double_value);
+        assert(monotonic_order_sort(values, n, out, workspace));
+        assert(memcmp(out, expected, n * sizeof(double)) == 0);
+    }
+    free(values); free(out); free(workspace); free(expected);
+}
+
 int main(void) {
+    test_two_level_value_sort_matches_reference();
     test_large_scale_parallel_argsort_matches_reference();
     test_two_level_argsort_adversarial_shapes();
     const size_t n = 10000u;

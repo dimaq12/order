@@ -97,20 +97,37 @@ tracks the same numbers. Note for phase 4: at 1M the Python layer adds
 `Order.argsort`/`Order.index` improvement through the real Python path (not
 only the C harness); no benchmark regression at any N in section C sizes.
 
-### Phase 2 — two-level value sort, adaptive (`1.1`)
+### Phase 2 — two-level value sort (`1.1`) — DONE, and the dip is solved
 
-- [ ] port the reduced-pass two-level value sort behind an adaptive
-  dispatch: flat in the measured dip region, two-level elsewhere;
-- [ ] bracket the 3M dip empirically on this machine (sweep 2.5M-4.5M) so
-  the dispatch bounds are evidence, not guesses; document that the bounds
-  are machine-specific and how to re-derive them;
-- [ ] same test laws and sanitizer bar as phase 1;
-- [ ] if the dip cannot be bracketed stably, ship two-level only above the
-  5M-side crossover (the conservatively-proven win region) and record that
-  decision honestly.
+The planned "adaptive dispatch around the dip" turned out to be
+unnecessary, because the dip was diagnosed away first:
 
-**Exit gate:** bit-identical outputs everywhere; `Order.sort` end-to-end
-wins in the claimed regimes and regresses nowhere.
+- [x] **3M dip root cause found**: fine sweep (2.5M-4.5M) plus a
+  phase-instrumented build showed the dip was never a property of the
+  algorithm — the prototype malloc/freed three 8N-byte buffers inside
+  every timed call, and at ~2.5M that per-call mmap/page-fault cost peaked
+  relative to the flat kernel's cost curve. With buffers reused, the
+  algorithm wins at every N (phase-timed: +10% at 1M, +27% at 2.5M, +39%
+  at 4M, +54% at 8M);
+- [x] integrated `radix_sort_two_level` accordingly uses the **caller's
+  existing out/workspace buffers** for all O(N) state (encode into
+  workspace, partition into out, per-bucket LSD in place, in-place
+  decode); transient extras are only the O(2^j) bucket tables and an
+  O(largest-bucket) scratch; allocation failure falls back to flat;
+- [x] dispatch: serial non-NaN path, n >= 32768, after the
+  ascending/descending/counting fast paths, OpenMP-parallel path
+  unchanged and first — no dip region to avoid, so no valley dispatch;
+- [x] same test-law bar as phase 1: C reference tests (duplicate-heavy,
+  one-hot-MSD-bucket, uniform at n=40000 vs qsort), Python adversarial
+  shapes incl. signed zeros/±inf/NaN vs `np.sort`; all suites and all
+  three sanitizer configurations clean.
+
+**Exit-gate measurement (same-run interleaved A/B, old 1.0.0 kernel vs
+integrated, medians of 9):** 100k 0.82→0.69 ms (+16%), 1M 6.75→5.48 ms
+(+19%), 2.5M — the former dip floor — 17.43→15.79 ms (+9%), 4M
+34.79→23.93 ms (+31%), 10M 146.72→60.92 ms (**2.4x, now faster than
+np.sort's 70.45 ms at that size**). Wins at every measured N; the
+remaining np.sort gap is now confined to the mid-range (1M: 5.48 vs 3.86).
 
 ### Phase 3 — debt tail cleanup (`1.1`)
 

@@ -183,6 +183,11 @@ static inline double value_from_key(uint64_t key) {
     return value;
 }
 
+/* Cache-aware two-level paths (defined after the flat kernels below). */
+#define TWO_LEVEL_MIN_N 32768u
+static int radix_sort_two_level(const double *values, size_t n, double *out,
+                                double *workspace);
+
 /* Exact fast path for dense integer-valued float64 domains. */
 static int try_integer_counting_sort(const double *values, size_t n, double *out) {
     const size_t sample = n < 64u ? n : 64u;
@@ -329,6 +334,11 @@ int monotonic_order_sort(const double *values, size_t n, double *out,
     }
 #endif
 
+    if (!has_nan && n >= TWO_LEVEL_MIN_N &&
+        radix_sort_two_level(values, n, out, workspace)) {
+        return 1;
+    }
+
     if (!has_nan) {
         for (size_t i = 0; i < n; ++i) {
             store_payload(workspace + i, order_key_u64(values[i]));
@@ -424,7 +434,6 @@ size_t monotonic_order_unique_sorted(const double *sorted, size_t n, double *out
    short per-bucket LSD removes that gather entirely. Transient pair
    buffers are allocated per call (their cost is included in every
    measured win); any allocation failure falls back to the flat path. */
-#define TWO_LEVEL_MIN_N 32768u
 #define INSERTION_CUTOFF 128u
 
 #ifdef _OPENMP
@@ -526,6 +535,107 @@ static int radix_argsort_two_level(const uint64_t *keys, size_t n,
     }
     for (size_t i = 0u; i < n; ++i) indices[i] = bucketed[i].index;
     free(bucketed); free(offsets); free(scratch); free(cursor);
+    return 1;
+}
+
+/* Two-level value sort over encoded keys stored in double payload slots.
+   Uses only the caller's out/workspace buffers for the O(N) state (the
+   EPIC_SORT_PERFORMANCE §11 "3M dip" was per-call allocation cost in the
+   prototype, not the algorithm — phase timing shows the algorithm wins at
+   every N once buffers are reused); the transient extras are the O(2^j)
+   bucket tables and an O(largest bucket) scratch. */
+static void insertion_sort_slots(double *slots, size_t n) {
+    for (size_t i = 1u; i < n; ++i) {
+        const uint64_t key = payload_key(slots + i);
+        size_t j = i;
+        while (j > 0u && payload_key(slots + j - 1u) > key) {
+            store_payload(slots + j, payload_key(slots + j - 1u));
+            --j;
+        }
+        store_payload(slots + j, key);
+    }
+}
+
+static void lsd_radix_slots(double *slots, size_t n, double *scratch,
+                            unsigned bit_count) {
+    size_t counts[RADIX_SIZE];
+    const unsigned passes = (bit_count + RADIX_BITS - 1u) / RADIX_BITS;
+    double *src = slots;
+    double *dst = scratch;
+    for (unsigned pass = 0u; pass < passes; ++pass) {
+        const unsigned shift = pass * RADIX_BITS;
+        const unsigned remaining = bit_count - shift;
+        const size_t buckets = remaining < RADIX_BITS
+                                 ? ((size_t)1u << remaining) : (size_t)RADIX_SIZE;
+        const uint64_t mask = (uint64_t)(buckets - 1u);
+        memset(counts, 0, buckets * sizeof(size_t));
+        for (size_t i = 0u; i < n; ++i)
+            ++counts[(size_t)((payload_key(src + i) >> shift) & mask)];
+        size_t offset = 0u;
+        for (size_t bucket = 0u; bucket < buckets; ++bucket) {
+            const size_t count = counts[bucket];
+            counts[bucket] = offset;
+            offset += count;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            const uint64_t key = payload_key(src + i);
+            store_payload(dst + counts[(size_t)((key >> shift) & mask)]++, key);
+        }
+        double *swap = src; src = dst; dst = swap;
+    }
+    if (src != slots) memcpy(slots, src, n * sizeof(double));
+}
+
+static int radix_sort_two_level(const double *values, size_t n, double *out,
+                                double *workspace) {
+    const unsigned top_bits = two_level_partition_bits(n);
+    const unsigned shift = 64u - top_bits;
+    const size_t bucket_count = (size_t)1u << top_bits;
+    size_t *offsets = (size_t *)calloc(bucket_count + 1u, sizeof(size_t));
+    size_t *cursor = (size_t *)malloc(bucket_count * sizeof(size_t));
+    if (offsets == NULL || cursor == NULL) {
+        free(offsets);
+        free(cursor);
+        return 0;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t key = order_key_u64(values[i]);
+        store_payload(workspace + i, key);
+        ++offsets[(size_t)(key >> shift) + 1u];
+    }
+    size_t largest = 0u;
+    for (size_t b = 0u; b < bucket_count; ++b) {
+        if (offsets[b + 1u] > largest) largest = offsets[b + 1u];
+        offsets[b + 1u] += offsets[b];
+    }
+    double *scratch = largest >= INSERTION_CUTOFF
+        ? (double *)malloc(largest * sizeof(double)) : NULL;
+    if (largest >= INSERTION_CUTOFF && scratch == NULL) {
+        free(offsets);
+        free(cursor);
+        return 0;
+    }
+    memcpy(cursor, offsets, bucket_count * sizeof(size_t));
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t key = payload_key(workspace + i);
+        store_payload(out + cursor[(size_t)(key >> shift)]++, key);
+    }
+    for (size_t b = 0u; b < bucket_count; ++b) {
+        const size_t begin = offsets[b];
+        const size_t size = offsets[b + 1u] - begin;
+        if (size < 2u) continue;
+        if (size < INSERTION_CUTOFF) {
+            insertion_sort_slots(out + begin, size);
+        } else {
+            lsd_radix_slots(out + begin, size, scratch, shift);
+        }
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        out[i] = value_from_key(payload_key(out + i));
+    }
+    free(offsets);
+    free(cursor);
+    free(scratch);
     return 1;
 }
 

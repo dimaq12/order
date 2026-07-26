@@ -474,11 +474,16 @@ What reproduced from section 8, and what changed:
   in every one of the 30+ measured configurations (4-12%), and it moves
   the win region down the size axis: two-level was recorded as "never wins
   below the crossover", but reduced wins at N=1M (+16%) and N=2M (+18%)
-  outright. The one reproducible exception is a narrow dip around N=3M
-  (−3%, reproduced across two independent runs) whose cause is not
-  established — it sits near where flat's 48MB working set approaches this
-  machine's L3 while the partition pass's own footprint peaks; treat the
-  dip as real on this machine and unexplained, not as noise.
+  outright. The one reproducible exception was a narrow dip around N=3M
+  (−3%, reproduced across two independent runs). **Resolved during
+  integration (EPIC_CACHE_AWARE_KERNELS.md phase 2): the dip was per-call
+  allocation cost — this prototype malloc/frees three 8N-byte buffers
+  inside every timed call, and around 2.5-3M that mmap/page-fault cost
+  peaks relative to the flat kernel's cost curve. A phase-instrumented
+  build with buffers hoisted out of the timed region wins at every N
+  (+10% at 1M through +54% at 8M), and the integrated kernel, which reuses
+  the caller's out/workspace buffers, confirms: +9% at the former dip
+  floor of 2.5M, wins everywhere.**
 - **Caveat inherited from ORDER_ENGINE_RESULTS.md:** flat-kernel absolute
   times still wobble run to run on this container (one 2M run measured
   flat at 22.8 ms vs the stable ~13.4 ms; 10M flat spanned 143-154 ms

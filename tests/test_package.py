@@ -856,6 +856,25 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(np.array_equal(order.argsort(ascending),
                                        np.arange(n, dtype=np.intp)))
 
+    def test_two_level_value_sort_adversarial_shapes_match_reference(self):
+        # n >= 32768 engages the cache-aware two-level float64 sort path.
+        n = 40_000
+        shapes = {
+            "duplicate-heavy": self.rng.integers(0, 13, size=n).astype(np.float64),
+            "all-equal": np.full(n, 7.5),
+            "one-hot-msd-bucket": 1e300 + self.rng.random(n) * 1e285,
+            "signed-zero-and-extremes": np.concatenate([
+                np.tile([0.0, -0.0, np.inf, -np.inf, 1e-308], n // 5)]),
+            "uniform": self.rng.standard_normal(n),
+            "descending-with-ties": -np.repeat(
+                np.arange(n // 4, dtype=np.float64), 4),
+        }
+        for label, values in shapes.items():
+            self.assert_same_float_order(order.sort(values), np.sort(values))
+        with_nan = np.where(self.rng.random(n) < 0.01,
+                            np.nan, self.rng.standard_normal(n))
+        self.assert_same_float_order(order.sort(with_nan), np.sort(with_nan))
+
     def test_argsort_plan_reports_two_level_path(self):
         engine = Order()
         small = engine.explain(np.arange(1_000, dtype=np.int64))
