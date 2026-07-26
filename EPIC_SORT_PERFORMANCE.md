@@ -8,9 +8,10 @@ prototype **validated with a real, substantial win — but only above a
 machine-dependent size threshold**; see section 9. **Independently
 reproduced from the section-10 recipe on 2026-07-26 (section 11), which
 also found a strictly better "reduced-pass" variant that wins at almost
-every N, not only above the crossover.** Not yet integrated into
-`monotonic_order.c` (section 10 checklist, pending an integration
-decision).
+every N, not only above the crossover; §12 extended the technique to the
+argsort kernel with a 2-5x win and no loss regime at all.** Integration is
+now owned by `EPIC_CACHE_AWARE_KERNELS.md` (target 1.1.0); this document
+stays informational as the evidence record.
 
 **Primary objective:** understand *why* `Order`'s single-threaded exact
 `float64` radix sort is ~1.6-2.1x slower than `np.sort` at N=1,000,000

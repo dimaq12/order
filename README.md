@@ -26,7 +26,8 @@ moving arbitrary payload objects inside the native kernel.
 |---|---|
 | [Theory](THEORY.md) | Mathematical contracts, exactness boundaries and proofs |
 | [Monotonic-key epic](EPIC_MONOTONIC_KEYS.md) | Historical record of the pre-`Order` delivery (superseded) |
-| [Order-engine epic](EPIC_ORDER_ENGINE.md) | Unified runtime, indexing and delivery plan |
+| [Order-engine epic](EPIC_ORDER_ENGINE.md) | Unified runtime, indexing and delivery plan (complete, 1.0.0) |
+| [Cache-aware kernels epic](EPIC_CACHE_AWARE_KERNELS.md) | Two-level kernel integration, debt cleanup and the 1.1.0 release plan |
 | [Order engine results](ORDER_ENGINE_RESULTS.md) | Reproducible performance measurements |
 | [Migration guide](MIGRATION.md) | Mapping from the removed standalone helpers to `Order` |
 | [Changelog](CHANGELOG.md) | Release history |
