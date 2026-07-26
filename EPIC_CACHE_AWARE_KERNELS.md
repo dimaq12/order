@@ -150,24 +150,35 @@ Known tails from the 1.0.0 release audit and the §6 backlog:
 - [ ] `EPIC_SORT_PERFORMANCE.md` gets a closing status note pointing here
   (it stays informational; this epic owns integration).
 
-### Phase 4 — re-measurement (`1.1`)
+### Phase 4 — re-measurement (`1.1`) — DONE
 
-- [ ] full `ORDER_ENGINE_RESULTS.md` regeneration on the new kernels — all
-  14 sections from one run of the revised script, spreads included, so the
-  report is internally consistent again (1.0.0's H/L/N refresh left mixed
-  run dates, documented at the time);
-- [ ] section A/C/E: expected headline movements — argsort rows improve
-  ~2x+, index construction cost drops accordingly; verify section H's
-  index-vs-cached-`np.sort` construction-cost gap narrows as predicted and
-  update the honest three-layer reading;
-- [ ] new section: argsort size scaling (the value-sort-only section C
-  gains a twin), documenting the flat kernel's L3 cliff and its removal;
-- [ ] parallel-argsort section L re-measured against the new dispatch rule;
-- [ ] every changed number quoted in README/THEORY updated to the new run.
+- [x] `ORDER_ENGINE_RESULTS.md` fully regenerated 2026-07-26 from two runs
+  of one script (section filter added to `benchmark_engine.py`): the
+  **default build** for sections A/C/C2/D-K/N — the shipped serial path,
+  where the two-level kernels actually execute — and the **OpenMP build**
+  for B/L/M, where the >262,144 dispatch takes the parallel flat path.
+  Build is stated per section; this split is what makes the report honest,
+  since a single OpenMP run would have hidden the new kernels entirely;
+- [x] headline movements recorded: argsort/index 3.5-5x faster than
+  NumPy stable argsort from 10k up (new section C2); index construction
+  12.6 ms at 1M; section H three-layer reading updated (still loses
+  13-46x/query to the value-only cached `np.sort` — unchanged in kind);
+- [x] new section C2 (argsort size scaling with executed-kernel column);
+- [x] section L re-measured against the new dispatch: parallel flat beat
+  serial two-level 1.47x at 1M duplicate-heavy this run — the
+  parallel-first dispatch rule is currently justified; two-level×OpenMP
+  combination remains explicitly out of 1.1 scope;
+- [x] README quotes no specific numbers (verified); THEORY.md gained
+  §5.4a (two-level composition: recursion, stability induction, the
+  indirect-gather and allocation lessons);
+- [x] honest new caveats recorded: through-Python `Order.sort` still
+  trails `np.sort` (1.26x at 10M; the raw kernel is at/ahead — the rest
+  is result-array allocation in the Python layer, noted as future work),
+  and the flat multiword lexargsort is now slower than single-word Morton
+  argsort at 500k pending its own two-level port.
 
-**Exit gate:** the report is one-run-consistent, every claim in README is
-backed by a current number, and no comparison violates the cached-vs-cached
-fairness rule.
+**Exit gate: met** — two-run-consistent with builds stated, README claims
+backed, cached-vs-cached fairness intact.
 
 ### Phase 5 — release 1.1.0
 

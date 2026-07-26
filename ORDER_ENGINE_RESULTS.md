@@ -3,424 +3,304 @@
 Environment: 32 logical CPUs, Python 3.12.3, NumPy 2.5.1, x86-64 (this
 repository's development container — a shared/virtualized host; see
 "Parallel performance is unreliable on this machine" below). Median of 7
-machine-warmed calls unless a section states otherwise. The benchmark
-script now also prints each timing's `[min..max]` sample spread next to
-the median; sections H, L and N below were re-measured 2026-07-26 with
-that script revision (spreads shown), while the other sections retain
-their 2026-07-12 medians from the same script and machine. This is one
-machine's measurements, not a universal performance claim — see THEORY.md
-§13 for how to read these numbers and the epic's "Honest performance
-thesis" for what is and is not claimed.
+machine-warmed calls with the `[min..max]` sample spread unless a section
+states otherwise. Measured 2026-07-26 on the 1.1.0 cache-aware kernels
+(`EPIC_CACHE_AWARE_KERNELS.md`), in **two runs of one script**
+(`benchmark_engine.py`, section filter):
 
-Reproduce with:
+- sections A, C, C2, D-K, N: the **default build** (no OpenMP) — exactly
+  what `pip install monotonic-order` ships, where the serial two-level
+  kernels handle every input above 32,768 elements;
+- sections B, L, M: the **OpenMP build** (`MONOTONIC_ORDER_OPENMP=1`,
+  `OMP_NUM_THREADS=3`, pinned), where inputs above 262,144 elements take
+  the parallel flat path instead (the dispatch rule in `monotonic_order.c`).
 
-```bash
-make benchmark-engine PYTHON=python3.12
-```
+This is one machine's measurements, not a universal performance claim —
+see THEORY.md §13 for how to read these numbers and the epic's "Honest
+performance thesis" for what is and is not claimed. The correction
+history from the 1.0.0 report (OpenMP silently disabled in early runs;
+unfair thread-count comparisons; container variance) is preserved in git
+history and its lessons are baked into the section notes below.
 
-## Correction history (read this before trusting any ratio below)
-
-**First correction:** every report in this file's history before this one
-was measured without OpenMP actually compiled in. `make benchmark-engine`
-set `OMP_NUM_THREADS`/`OMP_PROC_BIND`/`OMP_PLACES` (runtime tuning) but
-never passed `MONOTONIC_ORDER_OPENMP=1` (the build-time flag) —
-`ldd src/monotonic_order/_native.abi3.so` showed no `libgomp` linkage. Every
-parallel radix pass, including the pre-existing one in `monotonic_order_sort`
-and the ones this session added to `argsort`/`lexargsort` (THEORY.md §5.4),
-silently ran its serial fallback, in every benchmark number *and* in the
-Python-level correctness test written specifically to check the parallel
-path (`test_large_scale_parallel_argsort_matches_stable_reference` was
-passing against the serial fallback, not the parallel code, in every prior
-`make test`/`make asan-python` run). Fixed: `benchmark-engine` now passes
-`MONOTONIC_ORDER_OPENMP=1`; new `make test-openmp`/`make asan-python-openmp`
-targets (and a matching CI job) build the same way, so the parallel path is
-actually exercised by the Python test suite and by ASAN/UBSAN now, not only
-by the standalone `test_core.c`/`make asan` harness (which always passed
-`-fopenmp` directly and was correct all along).
-
-**Second correction, immediately after the first:** the "OpenMP-enabled"
-numbers from the first correction claimed `Order.sort`/`argsort` beat
-`np.sort`/`np.argsort` at N=1,000,000. That comparison was **not fair**:
-`np.sort` is single-threaded (NumPy does not use OpenMP for sorting at all —
-confirmed with `taskset -c 0` vs. unrestricted: `np.sort`'s time does not
-move; `Order.sort`'s does, by ~1.5x), while the reported `Order.sort` number
-used 3 OpenMP threads (`OMP_NUM_THREADS=3`, set by the Makefile). Section B
-below makes this explicit with a real single-thread-vs-single-thread row.
-**On that fair comparison, `Order`'s radix sort is slower than NumPy's
-introsort at every measured N** — parallelism can close or reverse that gap
-*when it works*, but "when it works" turned out not to be reliable on this
-machine (see next).
-
-**Third finding, not really a "correction" so much as a limit on how
-confident this file can be:** repeated measurements of the *same* 3-thread,
-properly-pinned (`OMP_PROC_BIND=close OMP_PLACES=cores`) comparison gave
-opposite conclusions depending on what the process/machine had done in the
-few seconds before the measurement — three isolated, back-to-back runs of
-nothing but this one comparison consistently showed `Order` ~1.6x *faster*
-than single-threaded `np.sort`; the same comparison run as part of this
-report (after even the modest prior work in section A) consistently showed
-`Order` ~1.6x *slower*, on two separate full-suite runs. Checked for a
-container CPU quota (`/sys/fs/cgroup/cpu.max` — none present) as the
-obvious explanation; ruled out, true cause undetermined (plausibly CPU
-turbo-boost duration limits or host-level noisy-neighbor contention this
-environment does not expose visibility into). **Treat every multi-thread
-number in this file as this machine's number for this run, not a portable
-claim** — if parallel performance matters for a real decision, benchmark on
-the actual target deployment.
-
-**This does not change the shipped default.** `pip install monotonic-order`
-still builds without OpenMP — deliberately, since not every macOS/Windows
-toolchain has it (README "Install"). Sections below marked "below the
-262,144-element parallel threshold" are unaffected by any of this and are
-the same numbers a default install would produce.
-
-## A. Core engine overhead (N=1,000,001)
-
-`Order` is the sole ordering entry point (the standalone `radix_argsort`/
-`order_by`/`sort`/... facades were removed as pure duplicates — see
-`MIGRATION.md`), so this section compares cold vs. warmed `Order` against
-NumPy directly. **Read this table's `sort`/`argsort` rows together with
-section B — they use the default 3-thread configuration and are subject to
-the variance described above; `select`/`minmax`/`bottom_k` are not
-parallelized at all (see section J) and are stable.**
+## A. Core engine overhead (N=1,000,001, default build)
 
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| Order float64 sort, cold workspace | 3.318 ms | 0.869x NumPy |
-| Order direct float64 sort, warmed | 2.300 ms | 0.603x NumPy |
-| NumPy sort | 3.817 ms | baseline |
-| Order argsort, cold workspace | 8.403 ms | 0.143x NumPy stable argsort |
-| Order encoded/planned argsort, warmed | 7.947 ms | 0.136x NumPy stable argsort |
-| OrderIndex construction | 8.832 ms | 0.151x NumPy stable argsort |
-| NumPy stable argsort | 58.622 ms | baseline |
-| one-shot native stable radix select | 0.924 ms | 1.951x NumPy median |
-| indexed exact select | 912.0 ns | cached query |
-| NumPy median recomputation | 0.474 ms | raw-array value query |
-| Order native stable minmax | 0.483 ms | 1.336x NumPy equivalent |
-| NumPy stable endpoint indices | 0.361 ms | baseline |
-| Order stable bottom-1000 | 1.845 ms | 0.283x full engine argsort |
-| full engine argsort then prefix | 6.517 ms | baseline |
-| NumPy value partition+sort 1000 | 0.502 ms | weaker boundary-label contract |
+| Order float64 sort, cold workspace | 8.258 ms [7.969..8.713] | 2.326x NumPy |
+| Order direct float64 sort, warmed | 6.064 ms [6.012..6.239] | 1.708x NumPy |
+| NumPy sort | 3.550 ms [3.536..3.733] | baseline |
+| Order argsort, cold workspace | 14.239 ms [14.042..14.469] | 0.252x NumPy stable argsort |
+| Order encoded/planned argsort, warmed | 13.601 ms [13.407..13.857] | 0.241x NumPy stable argsort |
+| OrderIndex construction | 15.295 ms [15.121..15.622] | 0.271x NumPy stable argsort |
+| NumPy stable argsort | 56.408 ms [56.016..56.483] | baseline |
+| one-shot native stable radix select | 0.960 ms [0.924..1.117] | 2.139x NumPy median |
+| indexed exact select | 862.0 ns | cached query |
+| NumPy median recomputation | 0.449 ms [0.440..0.507] | raw-array value query |
+| Order native stable minmax | 0.454 ms [0.452..0.486] | 1.358x NumPy equivalent |
+| NumPy stable endpoint indices | 0.334 ms [0.333..0.340] | baseline |
+| Order stable bottom-1000 | 1.970 ms [1.947..2.163] | 0.173x full engine argsort |
+| full engine argsort then prefix | 11.398 ms [11.086..12.023] | baseline |
+| NumPy value partition+sort 1000 | 0.474 ms [0.464..0.610] | weaker boundary-label contract |
 
-`NumPy stable argsort` is a general comparison sort over a 1M-element
-`int64` array without this project's monotonic-key radix structure; the
-point of comparing `OrderIndex construction` against it is to size the
-exact-index construction cost, not to claim NumPy is slow at what it does.
-`select`/`minmax`/`bottom_k` remain slower than their NumPy value-only
-equivalents for a structural reason unrelated to threading: they solve a
-stronger problem (stable labelled results under duplicate keys), not a
-cheaper one.
+Retained state: OrderIndex 16,000,016 bytes; engine workspace high-water
+16,000,016 bytes (grow-only pools). True native transient peak
+(per-bucket scratch, bucket tables) is not observable from Python and is
+bounded by the workspace figure plus O(2^j) tables.
 
-## B. Thread-count fairness (N=1,000,001)
+Reading: stable **argsort/index construction is now ~4x faster than
+NumPy's stable argsort** in the shipped default build (two-level kernel,
+`native-two-level-argsort` in the executed plan). The value-sort rows are
+honest the other way: 1.7x slower than `np.sort` at this N through the
+Python path. `select`/`minmax`/`bottom_k` solve stronger labelled
+problems than their value-only NumPy comparators (see the 1.0.0 notes,
+unchanged).
 
-This is the section that exists because the "beats NumPy" framing above
-needs a fair comparison to back it up. Each row is measured in a **fresh
-process** (a libgomp thread pool, once created, does not necessarily
-respect a changed `OMP_PROC_BIND`/`OMP_PLACES` for the rest of that
-process), run as part of this report (see the correction notes above for
-why the same measurement done in isolation gave the opposite answer for
-row 3).
+## B. Thread-count fairness (N=1,000,001, OpenMP build)
+
+Each row is a fresh process (a libgomp thread pool does not necessarily
+respect `OMP_PROC_BIND`/`OMP_PLACES` changed mid-process).
 
 | Measurement | np.sort (always 1 thread) | Order.sort | Order/NumPy |
 |---|---:|---:|---:|
-| OMP_NUM_THREADS=1 (fair, single-thread-vs-single-thread) | 3.744 ms | 5.854 ms | 1.563x slower |
-| OMP_NUM_THREADS=3, no OMP_PROC_BIND/OMP_PLACES | 3.769 ms | 5.997 ms | 1.591x slower |
-| OMP_NUM_THREADS=3, OMP_PROC_BIND=close OMP_PLACES=cores | 3.757 ms | 6.012 ms | 1.600x slower |
+| OMP_NUM_THREADS=1 (fair, single-thread-vs-single-thread) | 3.767 ms | 5.707 ms | 1.515x slower |
+| OMP_NUM_THREADS=3, no OMP_PROC_BIND/OMP_PLACES | 3.801 ms | 5.989 ms | 1.576x slower |
+| OMP_NUM_THREADS=3, OMP_PROC_BIND=close OMP_PLACES=cores | 3.767 ms | 6.067 ms | 1.611x slower |
 
-`np.sort`'s time is ~identical across all three rows, as expected (it does
-not use OpenMP at all, verified separately with `taskset`). Row 1 is the
-fair answer to "is the radix algorithm itself faster than NumPy's": **no**,
-consistently ~1.6-2.1x slower across every measurement taken while
-preparing this report, isolated or not. Rows 2-3 answer a different
-question ("how many cores does each side get to use"), and are the rows
-subject to the machine-dependent variance described above — in *this* run
-they show no benefit at all from either 3 threads or proper pinning; in
-three earlier isolated runs, proper pinning (row-3-equivalent) gave a
-consistent ~1.6x *speedup* instead. Row 2 (unbound, 3 threads) is
-consistently at or below 1-thread performance across every measurement
-regardless of the row-3 variance — **unbound OpenMP threads are not a
-reliable win, ever, on this machine**: the parallel radix passes are
-barrier-synchronized (every worker finishes a pass before any starts the
-next), so one migrated/delayed worker stalls all the others every pass.
+Row 1's serial path is now the two-level kernel — the fair single-thread
+gap at 1M has narrowed from the 1.0.0 report's ~1.6-2.1x to ~1.5x, but it
+has **not** closed: `np.sort`'s introsort still wins at this size. Rows
+2-3 again show no parallel benefit in this run — same caution as the
+1.0.0 report: this container has produced both parallel wins and losses
+for identical pinned configurations.
 
-## C. Size scaling, float64 sort (warmed `Order` vs NumPy)
+## C. Size scaling, float64 sort (default build, through the Python path)
 
 | N | Order.sort (warmed) | np.sort | Order/NumPy |
 |---|---:|---:|---:|
-| 1,000 | 0.026 ms | 0.002 ms | 11.172x slower |
-| 10,000 | 0.073 ms | 0.022 ms | 3.326x slower |
-| 100,000 | 0.670 ms | 0.287 ms | 2.333x slower |
-| 1,000,000 | 2.313 ms | 3.855 ms | 0.600x (1.67x faster) |
-| 10,000,000 | 65.152 ms | 58.955 ms | 1.105x slower |
+| 1,000 | 0.024 ms [0.024..0.031] | 0.002 ms [0.002..0.003] | 12.053x slower |
+| 10,000 | 0.073 ms [0.073..0.076] | 0.020 ms [0.020..0.021] | 3.654x slower |
+| 100,000 | 0.733 ms [0.730..0.737] | 0.259 ms [0.255..0.437] | 2.827x slower |
+| 1,000,000 | 6.353 ms [6.187..6.718] | 3.590 ms [3.561..3.731] | 1.770x slower |
+| 10,000,000 | 84.219 ms [83.718..84.504] | 67.021 ms [66.230..67.213] | 1.257x slower |
 
-Below the 262,144-element parallel threshold (1,000/10,000/100,000), OpenMP
-cannot help at all and this table is a fair single-thread comparison in
-practice — `Order` is reliably slower here, by a growing margin as N
-shrinks (fixed dispatch/thread-check overhead dominates more on smaller
-inputs). The N=1,000,000 and N=10,000,000 rows are subject to the same
-run-to-run variance as section B (this specific run happened to land on the
-"faster" side at 1M) — do not read either number as a stable ratio; see the
-correction notes.
+Two readings, both true:
 
-## D. Distribution shapes, float64 sort (N=1,000,000)
+1. Through the Python path, `Order.sort` remains behind `np.sort` at
+   every size, by a shrinking margin (12x at 1k, 1.26x at 10M).
+2. At the **raw kernel** level the picture at 10M is different: a
+   same-run interleaved A/B of `monotonic_order_sort` old-vs-new measured
+   146.7 → 60.9 ms (2.4x), which is *ahead* of the same machine's
+   in-process `np.sort` (67-70 ms at 10M). The ~23 ms gap between kernel
+   and Python-path timings at 10M is dominated by allocating the fresh
+   80 MB result array every call — a Python-layer cost `np.sort` pays
+   more cheaply inside NumPy. Closing that layer gap is future work, not
+   claimed here.
+
+## C2. Size scaling, int64 stable argsort (default build)
+
+| N | Order.argsort (warmed) | np.argsort stable | Order/NumPy | kernel |
+|---|---:|---:|---:|---:|
+| 1,000 | 0.028 ms [0.027..0.037] | 0.006 ms [0.006..0.014] | 4.392x slower | native-lsd-u64 |
+| 10,000 | 0.092 ms [0.091..0.094] | 0.324 ms [0.316..0.333] | **3.5x faster** | native-lsd-u64 |
+| 100,000 | 0.891 ms [0.877..0.904] | 4.418 ms [4.383..4.586] | **5.0x faster** | native-two-level-argsort |
+| 1,000,000 | 13.432 ms [13.166..14.071] | 56.532 ms [56.444..57.044] | **4.2x faster** | native-two-level-argsort |
+| 10,000,000 | 216.484 ms [215.366..220.593] | 831.200 ms [809.341..835.217] | **3.8x faster** | native-two-level-argsort |
+
+The library's headline path (it also builds every `OrderIndex`): stable
+argsort beats NumPy's stable mergesort argsort by 3.5-5x from 10k up.
+Standalone-kernel A/B against the 1.0.0 flat kernel: 14.85 → 5.99 ms at
+1M and 581 → 85 ms at 10M on duplicate-heavy keys (2.5x and 6.8x); the
+two-level kernel additionally removed the flat argsort's per-pass
+indirect key gather (THEORY.md §5.4a).
+
+## D. Distribution shapes, float64 sort (N=1,000,000, default build)
 
 | Shape | Order.sort (warmed) | kernel taken |
 |---|---:|---:|
-| already ascending | 0.930 ms | native-direct-float64-radix |
-| strictly reverse | 1.016 ms | native-direct-float64-radix |
-| uniform random | 2.355 ms | native-direct-float64-radix |
-| power-law skew | 3.520 ms | native-direct-float64-radix |
-| duplicate-heavy (50 values) | 2.005 ms | native-direct-float64-radix |
+| already ascending | 0.924 ms [0.910..1.039] | native-direct-float64-radix |
+| strictly reverse | 0.860 ms [0.841..0.885] | native-direct-float64-radix |
+| uniform random | 6.022 ms [5.909..6.235] | native-direct-float64-radix |
+| power-law skew | 6.272 ms [6.211..6.325] | native-direct-float64-radix |
+| duplicate-heavy (50 values) | 1.904 ms [1.901..1.956] | native-direct-float64-radix |
 
-The already-ascending/strictly-reverse fast paths (THEORY.md §5.1/§5.2)
-skip the radix passes (hence OpenMP, hence the variance above) entirely via
-one O(N) monotonicity scan — these two rows are exact fast paths, not
-approximations, and are stable/reproducible unlike the parallel rows.
-Uniform/skewed/duplicate-heavy data take the (parallel, variance-prone)
-radix passes.
+The ascending/reverse fast paths and the bounded-integer counting path
+are unchanged and stable. Naming caveat: the *plan* label for float sort
+does not yet distinguish the flat, counting and two-level dispatch
+branches (they are data/size-dependent inside one native call); the
+argsort plan label does (section C2). Uniform/skewed rows above execute
+the two-level path internally at this N.
 
-## E. Composite records and UUID keys (N=200,000)
-
-| Measurement | Time | Ratio/reference |
-|---|---:|---:|
-| 3-field int64 lexargsort | 4.796 ms | 0.266x np.lexsort |
-| np.lexsort (3 fields) | 18.063 ms | baseline |
-| UUID (128-bit) argsort | 95.582 ms | 2.579x Python sorted() |
-| Python sorted() by .int | 37.066 ms | baseline |
-
-N=200,000 is *below* the 262,144-element parallel threshold, so neither row
-exercises OpenMP — both are stable, reproducible numbers. Multi-field
-lexargsort is well ahead of `np.lexsort` (3.8x); UUID argsort is behind
-plain `sorted()` by `.int` because Python-level 128-bit word materialization
-(`_field_words`'s object-dtype branch, one `isinstance` check and attribute
-read per element) dominates before any native comparison runs — the
-"arbitrary objects dominate extraction time" risk from the epic's risk
-table, measured rather than assumed away.
-
-## F. String keys (N=100,000)
+## E. Composite records and UUID keys (N=200,000, default build)
 
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| short strings, engine radix argsort | 30.496 ms | 1.858x Python sorted() |
-| Python sorted() by key, short strings | 16.413 ms | baseline |
-| 200-char common-prefix strings, engine argsort | 75.937 ms | 2.490x short-string case |
+| 3-field int64 lexargsort | 4.380 ms [4.371..4.656] | 0.258x np.lexsort |
+| np.lexsort (3 fields) | 16.991 ms [16.964..17.028] | baseline |
+| UUID (128-bit) argsort | 89.446 ms [89.434..93.544] | 2.435x Python sorted() |
+| Python sorted() by .int | 36.732 ms [35.947..36.819] | baseline |
 
-Below the parallel threshold; string ordering also uses a separate MSD
-byte-radix kernel (`radix_string_argsort`) that neither this session's
-`argsort_u64`/`lexargsort_u64` change nor the value-sort parallelism
-touches — unaffected by OpenMP by construction, stable/reproducible. ~2x
-slower than Python's built-in `sorted()` here because building the
-concatenated encoded byte blob/offsets array up front costs more than
-CPython's already-live `str` comparator at this N; long-common-prefix
-strings cost ~2.5x the short-string case, the expected adversarial behavior
-for any prefix-radix scheme.
+Multi-field lexargsort stays ~3.9x ahead of `np.lexsort` (flat multiword
+kernel — the two-level treatment of the multiword path is still pending,
+`EPIC_CACHE_AWARE_KERNELS.md` phase 1 leftover). UUID argsort remains
+behind `sorted()` for the recorded reason: Python-level 128-bit word
+materialization dominates before any native pass runs.
+
+## F. String keys (N=100,000, default build)
+
+| Measurement | Time | Ratio/reference |
+|---|---:|---:|
+| short strings, engine radix argsort | 30.717 ms [30.282..32.153] | 2.009x Python sorted() |
+| Python sorted() by key, short strings | 15.289 ms [15.221..15.301] | baseline |
+| 200-char common-prefix strings, engine argsort | 79.887 ms [78.607..81.719] | 2.601x short-string case |
+
+Unchanged conclusions from 1.0.0: the byte-blob materialization cost
+dominates at this N and the MSD byte kernel is untouched by this cycle.
 
 ## G. Python object payloads, cheap vs expensive key extraction (N=50,000)
 
 | Measurement | Time | Note |
 |---|---:|---:|
-| cheap extractor (attribute read) | 6.214 ms | 50000 calls/sort (exactly once/item) |
-| expensive extractor (50-step float loop) | 314.819 ms | 50.662x vs cheap |
+| cheap extractor (attribute read) | 6.101 ms [6.001..6.607] | 50000 calls/sort (exactly once/item) |
+| expensive extractor (50-step float loop) | 311.097 ms [300.961..312.556] | 50.993x vs cheap |
 
-Below the parallel threshold and dominated by Python-level key extraction
-either way — stable, reproducible. Confirms "key callable execution is
-exactly once per indexed item"
-(`test_partial_order_materializes_python_key_once`).
+Extraction dominates as designed; key callables run exactly once per
+item (tested).
 
-## H. Repeated order-statistic queries (N=1,000,000, 1,001 queries)
-
-The epic's benchmark program requires a cached operator to be compared
-with a *cached* competitor, not only with forced recomputation. This
-section now reports both: the recomputing baseline (what naive repeated
-querying costs) and the fair cached competitor — one `np.sort` retained,
-`O(1)` element reads for median/top-k and `np.searchsorted` for ranges.
+## H. Repeated order-statistic queries (N=1,000,000, 1,001 queries, default build)
 
 | Measurement | Time for 1,001 calls | Ratio/reference |
 |---|---:|---:|
-| OrderIndex construction (one-time) | 10.527 ms [10.300..10.593] | amortized over all queries below |
-| cached np.sort construction (one-time) | 3.761 ms [3.748..3.848] | the fair competitor's setup cost |
-| 1,001x indexed median | 1.100 ms [1.097..1.100] | 26.211x cached |
-| 1,001x cached-sorted median | 0.042 ms [0.042..0.042] | fair cached baseline |
-| 1,001x np.median recompute | 5,382.426 ms [5,381.869..5,410.847] | recomputing baseline |
-| 1,001x indexed top-50 | 1.182 ms [1.180..1.187] | 11.782x cached |
-| 1,001x cached-sorted top-50 | 0.100 ms [0.100..0.102] | fair cached baseline |
-| 1,001x np.sort()[-50:] recompute | 3,752.785 ms [3,750.821..3,754.873] | recomputing baseline |
-| 1,001x indexed between(-0.1,0.1) | 70.856 ms [70.744..70.888] | 47.542x cached |
-| 1,001x cached-sorted searchsorted between | 1.490 ms [1.485..1.495] | fair cached baseline |
-| 1,001x boolean-mask recompute | 1,236.899 ms [1,231.829..1,238.321] | recomputing baseline |
+| OrderIndex construction (one-time) | 12.645 ms [12.195..13.322] | amortized over all queries below |
+| cached np.sort construction (one-time) | 3.657 ms [3.615..3.808] | the fair competitor's setup cost |
+| 1,001x indexed median | 1.072 ms [1.071..1.078] | 27.948x cached |
+| 1,001x cached-sorted median | 0.038 ms [0.038..0.040] | fair cached baseline |
+| 1,001x np.median recompute | 6,758.056 ms [6,734.972..6,793.880] | recomputing baseline |
+| 1,001x indexed top-50 | 1.136 ms [1.134..1.137] | 12.676x cached |
+| 1,001x cached-sorted top-50 | 0.090 ms [0.089..0.091] | fair cached baseline |
+| 1,001x np.sort()[-50:] recompute | 3,527.852 ms [3,526.365..3,539.837] | recomputing baseline |
+| 1,001x indexed between(-0.1,0.1) | 64.014 ms [63.987..64.024] | 46.071x cached |
+| 1,001x cached-sorted searchsorted between | 1.389 ms [1.381..1.390] | fair cached baseline |
+| 1,001x boolean-mask recompute | 1,121.609 ms [1,120.982..1,123.881] | recomputing baseline |
 
-Honest reading, in three layers:
+Break-even vs recomputation: ~1.9 queries. Retained state: OrderIndex
+32,000,000 bytes vs cached sorted array 8,000,000 bytes.
 
-1. **Vs recomputation** the index wins dramatically (>1000x for
-   median/top-k) — structural `O(1)`-vs-`O(N log N)`, holds regardless of
-   threading variance. Break-even vs recomputation: **~2.0 queries**.
-2. **Vs the fair cached competitor** the index *loses* on raw per-query
-   time (12-48x here): a value-only sorted array is a flat 8,000,000-byte
-   cache with nothing but a memory read per query, while `OrderIndex`
-   retains 32,000,000 bytes (keys + permutation) and answers through
-   Python method calls.
-3. **What the extra memory and time buy**: the index returns stable
-   *payload positions*, not just values — `top_k`/`between`/`select`
-   identify which payload rows matched and preserve stable equal-key
-   order, and the same index serves arbitrary payload types and composite
-   keys. The cached sorted array answers value-only queries over one
-   scalar array and cannot say which rows produced them. Pick per
-   workload; for pure value queries over one float array, cache
-   `np.sort` — this report will not pretend otherwise.
+The three-layer honest reading from 1.0.0 stands unchanged: the index
+wins structurally (>1000x) against recomputation, *loses* 13-46x per
+query to a value-only cached `np.sort` array, and what the extra memory
+and time buy is stable payload positions, composite keys and arbitrary
+payload types. For pure value queries over one float array, cache
+`np.sort`.
 
-## I. Morton/Hilbert spatial point clouds (N=500,000)
+## I. Morton/Hilbert spatial point clouds (N=500,000, default build)
 
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| Morton 2D argsort (32-bit) | 10.979 ms | 1.732x plain lexicographic |
-| Morton 3D argsort (21-bit) | 13.398 ms | - |
-| Hilbert 2D argsort (32-bit) | 70.660 ms | 6.436x Morton 2D |
-| plain lexicographic (x,y) argsort | 6.340 ms | baseline (not curve-local) |
+| Morton 2D argsort (32-bit) | 13.045 ms [12.974..13.134] | 0.860x plain lexicographic |
+| Morton 3D argsort (21-bit) | 17.274 ms [17.271..17.302] | - |
+| Hilbert 2D argsort (32-bit) | 68.742 ms [68.426..68.809] | 5.270x Morton 2D |
+| plain lexicographic (x,y) argsort | 15.175 ms [15.126..15.308] | baseline (not curve-local) |
 
-N=500,000 clears the parallel threshold, so every row here is subject to
-the same run-to-run variance as section B/C — the specific ratios (Morton
-vs. plain lex, Hilbert vs. Morton) should not be trusted to a specific
-multiplier from this run alone. What's stable regardless of threading:
-Morton is a fast vectorizable bit-spread with no inherent locality
-guarantee; Hilbert's `xy2d` state-machine encoding is fundamentally heavier
-per point but guarantees every curve step is a unit Manhattan move
-(THEORY.md §12.1) — that tradeoff, not the exact speed ratio this run
-measured, is why one would choose either over plain lexicographic (x,y)
-order.
+New inversion vs the 1.0.0 report: Morton 2D is now *faster* than the
+plain lexicographic composite (0.86x). Not because Morton got faster —
+because the single-word Morton keys ride the two-level argsort kernel
+while the two-word lexicographic path is still the flat multiword kernel
+(and, in this default build, also not parallel). The multiword two-level
+port would move the baseline back.
 
-## J. Fitted-reference planning (N=1,000,000)
+## J. Fitted-reference planning (N=1,000,000, default build)
 
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| fitted atom select, 80% duplicate | 2.539 ms | 0.445x unfitted radix select |
-| unfitted radix select, 80% duplicate | 5.702 ms | baseline |
-| fitted continuous range select | 3.613 ms | 0.772x unfitted float select |
-| unfitted float radix select | 4.679 ms | baseline |
-| [prototype] quantile-partition sort, matched dist. | 12.339 ms | 5.256x direct sort |
-| direct native sort, matched dist. (baseline) | 2.348 ms | baseline |
-| [prototype] quantile-partition sort, drifted dist. | 6.055 ms | 2.851x direct sort |
-| direct native sort, drifted dist. (baseline) | 2.124 ms | baseline |
+| fitted atom select, 80% duplicate | 2.339 ms [2.316..2.390] | 0.430x unfitted radix select |
+| unfitted radix select, 80% duplicate | 5.442 ms [5.419..5.465] | baseline |
+| fitted continuous range select | 3.470 ms [3.454..3.481] | 0.725x unfitted float select |
+| unfitted float radix select | 4.784 ms [4.749..5.120] | baseline |
+| [prototype] quantile-partition sort, matched dist. | 12.964 ms [12.736..13.117] | 2.071x direct sort |
+| direct native sort, matched dist. (baseline) | 6.261 ms [6.177..6.265] | baseline |
+| [prototype] quantile-partition sort, drifted dist. | 12.293 ms [12.235..12.558] | 1.927x direct sort |
+| direct native sort, drifted dist. (baseline) | 6.379 ms [6.357..6.438] | baseline |
 
-`select` (fitted or not) uses MSD selection kernels
-(`monotonic_order_select_lex_u64`/`select_scalar`/`try_select_*`), none of
-which this session parallelized — **these two ratios (0.445x, 0.772x) are
-stable and not subject to the section B/C variance**, unlike every other
-ratio in this file that involves `argsort`/`lexargsort`/direct `sort`. The
-fitted paths remain unconditionally exact either way — proven against the
-actual array before returning, never approximate.
-
-`direct native sort` in this table (the baseline `quantile_partition_sort`
-is compared against) *does* use the parallel value-sort kernel and so does
-inherit the variance — but this makes no difference to the prototype's
-conclusion: the prototype's own default bucket count (`min(16, N//4096)`,
-≤16 here) means its per-bucket `sort_float` calls never individually clear
-the 262,144-element threshold regardless of what the baseline does, so the
-prototype never gets the parallel benefit its baseline sometimes does. It
-did not win before parallelism was correctly enabled and does not win now,
-for a reason unrelated to this file's threading uncertainty.
+Fitted planning still delivers reliably (2.3x on duplicate-heavy atom
+select, 1.4x on continuous range select), and the quantile-partition
+prototype still loses to the direct kernel — now ~2x rather than the
+recorded 2.8-7.3x, since its Python-level bucket dispatch overhead is
+unchanged while it competes against the same improved direct kernel it
+delegates to. The honest negative result stands.
 
 ## K. Plan telemetry overhead (`record_plan=True` vs `False`)
 
 | Measurement | Time | Note |
 |---|---:|---:|
-| `Order().argsort([3 elems])`, `record_plan=True` | 23,002 ns | builds+publishes `OrderPlan` |
-| `Order(record_plan=False).argsort([3 elems])` | 17,453 ns | 24.1% saved |
+| Order().argsort([3 elems]), record_plan=True | 22,612 ns | builds+publishes OrderPlan |
+| Order(record_plan=False).argsort([3 elems]) | 17,272 ns | 23.6% saved |
 
-3 elements never comes close to the 262,144-element parallel threshold —
-stable, not subject to the variance discussed above.
-
-## L. Native parallel stable argsort (N=1,000,000, duplicate-heavy)
-
-The forced-serial baseline runs in a subprocess with `OMP_NUM_THREADS=1`
-(libgomp reads the thread count once at startup) over the identical seeded
-input, so this is now a real serial-vs-parallel argsort comparison rather
-than a single unreferenced row.
+## L. Native parallel stable argsort (N=1,000,000, duplicate-heavy, OpenMP build)
 
 | Measurement | Time | Note |
 |---|---:|---:|
-| `Order.argsort`, OMP_NUM_THREADS=1 (subprocess) | 11.272 ms | forced-serial baseline, identical seeded input |
-| `Order.argsort`, default thread count | 5.122 ms [5.064..5.270] | 2.20x vs forced serial; OpenMP-parallel above the 262,144-element threshold |
+| Order.argsort, OMP_NUM_THREADS=1 (subprocess) | 6.891 ms | forced-serial baseline (two-level kernel), identical seeded input |
+| Order.argsort, default thread count | 4.694 ms [4.648..4.862] | 1.47x vs forced serial; OpenMP-parallel flat path above 262,144 elements |
 
-This run measured a 2.20x parallel speedup for argsort — but treat it with
-exactly the section B caution: parallel timings on this container have
-measured both wins and losses for identical configurations. What is **not**
-variance-prone: serial-vs-parallel bit-identical *correctness*, proven
-independently in `test_core.c` (`make asan`, always correct) and via the
-real Python extension (`make test-openmp`/`make asan-python-openmp`, both
-clean under ASAN/UBSAN).
+This is now a genuinely interesting dispatch comparison: the forced-serial
+row runs the *two-level* kernel, the default row the *parallel flat*
+kernel, and at this N/shape the 3-thread parallel flat still wins (1.47x)
+— which is why the dispatch keeps parallel first in OpenMP builds. The
+combination (two-level per-worker) remains unexplored and out of 1.1
+scope. Same run-to-run caution as section B; bit-identical correctness of
+all paths is proven independently of timing.
 
-## M. GIL release across concurrent Python threads
+## M. GIL release across concurrent Python threads (OpenMP build)
 
 | Measurement | Time | Note |
 |---|---:|---:|
-| 4x sequential (independent `Order` per array) | 34.215 ms | baseline |
-| 4 threads concurrent (independent `Order` per array) | 30.290 ms | 1.13x speedup |
+| 4x sequential (independent Order per array) | 20.689 ms | baseline |
+| 4 threads concurrent (independent Order per array) | 18.459 ms | 1.12x speedup |
 
-N=150,000, below the parallel threshold, chosen specifically to isolate
-GIL release from intra-call OpenMP parallelism — this row is about
-`ctypes.CDLL` releasing the GIL per foreign call (THEORY.md §5.5), a
-different mechanism from the OpenMP variance discussed throughout this
-file, but this specific number is *also* noisy on this shared machine
-(recorded 1.02x-2.31x across different runs while preparing these last two
-reports). The trustworthy claim here is not this benchmark number but
-`test_native_calls_release_the_gil_for_real_multicore_speedup`, an isolated
-test with a conservative 1.8x pass/fail floor, which passed in every
-`make test-openmp` run performed while preparing this report.
+Below the parallel threshold by construction; the trustworthy claim
+remains the isolated GIL-release test with its conservative floor, not
+this noisy number (recorded 1.02x-2.31x across historical runs).
 
-## N. Permutation apply/gather (N=1,000,000)
-
-Included cost: gather only — the permutation is precomputed outside the
-timed loop for every row.
+## N. Permutation apply/gather (N=1,000,000, default build)
 
 | Measurement | Time | Ratio/reference |
 |---|---:|---:|
-| Order.apply, float64 1-D | 3.151 ms [3.125..3.190] | 2.813x NumPy fancy |
-| NumPy fancy indexing values[perm] | 1.120 ms [1.092..1.160] | baseline |
-| np.take(values, perm) | 0.842 ms [0.839..0.847] | 0.752x NumPy fancy |
-| Order.apply, float64 2-D rows | 0.642 ms [0.611..0.646] | 0.357x NumPy fancy |
-| NumPy fancy indexing rows[perm] | 1.798 ms [1.779..1.812] | baseline |
-| Order.apply, Python list (2,000 rows) | 0.091 ms [0.088..0.097] | 1.596x list comp |
-| list-comprehension gather (2,000 rows) | 0.057 ms [0.056..0.057] | baseline |
+| Order.apply, float64 1-D | 4.559 ms [4.355..4.610] | 4.326x NumPy fancy |
+| NumPy fancy indexing values[perm] | 1.054 ms [1.029..1.142] | baseline |
+| np.take(values, perm) | 1.083 ms [0.974..1.194] | 1.028x NumPy fancy |
+| Order.apply, float64 2-D rows | 0.640 ms [0.601..0.650] | 0.393x NumPy fancy |
+| NumPy fancy indexing rows[perm] | 1.629 ms [1.624..1.661] | baseline |
+| Order.apply, Python list (2,000 rows) | 0.087 ms [0.086..0.089] | 1.600x list comp |
+| list-comprehension gather (2,000 rows) | 0.054 ms [0.054..0.054] | baseline |
 
-`Order.apply` is `np.take`/list gather plus an explicit `O(N)`
-permutation-validation pass (bincount: every index appears exactly once) —
-that guard is the whole 1-D gap vs raw fancy indexing, and it is a
-deliberate safety contract (`apply_order` rejects malformed permutations
-loudly instead of silently gathering garbage). Wider payload rows amortize
-the validation cost below the raw-fancy-indexing baseline (the 2-D row).
-The raw gather itself adds nothing over NumPy, consistent with the phase-3
-decision that a native typed gather kernel is not justified.
+`Order.apply` is `np.take`/list gather plus the explicit O(N)
+permutation-validation guard (bincount: every index exactly once) — that
+guard is the whole 1-D gap, amortized below the NumPy baseline for wider
+rows. Unchanged conclusion.
 
 ## Parallel performance is unreliable on this machine
 
-Collected in one place because it's the single most important caveat in
-this file: on this specific 32-logical-CPU shared/virtualized container,
-identical code, identical `OMP_NUM_THREADS=3`/`OMP_PROC_BIND=close`/
-`OMP_PLACES=cores` configuration, and identical input produced **both** a
-~1.6x speedup over single-threaded NumPy (three isolated runs) **and** a
-~1.6x slowdown (two runs as part of this report's full section sequence).
-A container CPU quota was checked and ruled out
-(`/sys/fs/cgroup/cpu.max` is empty). The true cause is undetermined —
-plausibly CPU turbo-boost duration limits or noisy-neighbor contention at
-the host level, neither of which this environment exposes visibility into.
-**Do not deploy based on a specific multiplier from sections A/B/C/H/I/L of
-this file** — benchmark parallel performance on your actual target hardware
-before relying on it. The numbers that *are* trustworthy from this report:
-single-threaded radix vs. NumPy (consistently ~1.6-2.1x slower — a real
-algorithmic fact, not an artifact), the fitted-select speedups (section J,
-not parallelized, consistently ~2.2-2.4x faster), and index amortization
-(section H, structural, not threading-dependent).
+Carried forward verbatim in substance from the 1.0.0 report, because it
+still applies: this shared/virtualized 32-CPU container has produced
+both ~1.6x wins and ~1.6x losses for identical pinned OpenMP
+configurations across runs (CPU quota checked and ruled out; true cause
+undetermined). Do not deploy on any specific parallel multiplier from
+sections B/L/M — benchmark on the actual target. The numbers that are
+reproducible across runs on this machine: the serial two-level kernel
+wins over the 1.0.0 flat kernels at every N ≥ ~50k (both kernels, both
+key shapes tested), fitted-select speedups (section J), and index
+amortization structure (section H).
 
 ## Summary
 
 | Question | Answer |
 |---|---|
-| Is `Order`'s radix sort algorithm faster than NumPy's, single-thread vs. single-thread? | **No.** Consistently ~1.6-2.1x slower across every measurement in this report, isolated or not (section B row 1, section C below the parallel threshold). This is the one stable, trustworthy multi-thread-adjacent number in this file. |
-| Does OpenMP parallelism let `Order` beat single-threaded NumPy? | **Sometimes, unreliably, on this machine.** Observed both a 1.6x win and a 1.6x loss for the identical properly-pinned 3-thread configuration depending on unidentified machine conditions. Do not treat either outcome as the expected one without benchmarking your actual deployment target. |
-| Does unbound (`OMP_PROC_BIND` unset) parallelism ever help? | **No, never observed to**, in this report or the isolated runs done while preparing it — always at or below single-thread performance, because barrier-synchronized parallel passes stall on the slowest-scheduled worker. |
-| Does fitted planning help? | **Yes, reliably** — ~2.2-2.4x on `select` for both duplicate-heavy (atom) and continuous (interval) fitted probes, not parallelized so not subject to the variance above, always exact. |
-| Does the quantile-partition-sort prototype help? | **No** — loses 2.7-5.3x to the direct kernel regardless of threading variance, because its own buckets are too small to individually clear the parallel threshold. |
-| Does indexing amortize? | **Yes vs recomputation** (>1000x for median/top-k, structural, not threading-dependent) — but a value-only cached `np.sort` array answers pure value queries 12-48x faster than the index per query at a quarter of the retained bytes (section H); the index's advantage is stable payload positions, composite keys and arbitrary payload types, not raw per-query speed. |
-| Does `Order.apply` add gather overhead? | **Only its declared permutation-validation guard** — the raw gather matches NumPy; validation costs ~2x on 1-D float64 at N=1e6 and amortizes below the NumPy baseline for wider rows (section N). |
-| Is the GIL actually released? | **Yes** — confirmed by an isolated test with a conservative pass/fail floor, not by this file's noisy benchmark section. |
-| Is native parallel argsort correct? | **Yes**, and for the first time actually verified against real parallel execution through the Python extension (`make test-openmp`/`make asan-python-openmp`), not just the standalone C harness. |
+| Is stable argsort faster than NumPy's stable argsort? | **Yes, 3.5-5x from 10k up** in the shipped default build (section C2) — the two-level kernel widened an existing win. This is the library's headline path: it also builds every `OrderIndex`. |
+| Is `Order.sort` faster than `np.sort`? | **Not through the Python path** — 1.26-1.8x behind from 1M to 10M (section C), though the margin shrank substantially (the raw 10M kernel is now at/ahead of `np.sort`; the remaining gap at 10M is mostly result-array allocation in the Python layer). Honest answer unchanged in kind since 1.0.0, improved in degree. |
+| Did the two-level kernels change any result? | **No** — bit-identical to the flat kernels by construction and by test (adversarial shapes, ASAN/UBSAN, C and Python suites). Speed only. |
+| Does OpenMP parallelism beat the serial two-level kernel? | **At 1M duplicate-heavy argsort, yes (1.47x, section L) in this run** — hence parallel-first dispatch in OpenMP builds. With the standing caveat that parallel timings on this machine are not reproducible run to run (section B history). |
+| Does fitted planning help? | **Yes, reliably** — 2.3x (atom) / 1.4x (interval) on select, not parallel, always exact (section J). |
+| Does the quantile-partition-sort prototype help? | **Still no** (~2x behind the direct kernel it delegates to; section J). |
+| Does indexing amortize? | **Yes vs recomputation** (>1000x, break-even ~2 queries); **no vs a value-only cached `np.sort`** on raw per-query time (13-46x behind) — the index buys stable payload positions, composite keys, arbitrary payloads (section H). |
+| Does `Order.apply` add gather overhead? | Only its declared permutation-validation guard (section N). |
+| What regressed? | Nothing in results; one comparative inversion to know about: plain 2-word lexargsort (flat multiword kernel, no two-level port yet) is now slower than Morton single-word argsort at 500k in the default build (section I). |

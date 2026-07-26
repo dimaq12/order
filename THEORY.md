@@ -378,6 +378,52 @@ guarantee; the stable/reproducible finding is that unbound OpenMP threads
 barrier-synchronized passes above stall on whichever worker the OS schedules
 last each pass.
 
+### 5.4a Cache-aware two-level composition
+
+The flat LSD factorization of §4.2 performs, in every pass, a scatter whose
+destination is data-dependent across the whole `N`-element array. In the
+external-memory model (fast memory `M`, block size `B`) that costs `Θ(N)`
+block transfers per pass — not the optimal
+`Θ((N/B)·log_{M/B}(N/B))` — because consecutive writes essentially never
+share a block. The shipped kernels therefore rewrite the stable permutation
+recursively rather than flatly:
+
+```text
+Pi(x) = Pi_LSD(x)                                      if |x|·w <= M   (cache-resident base case)
+Pi(x) = ⊎_b Offset_b( Pi'(rho_j(x)_b) )               otherwise
+```
+
+where `rho_j` is one stable MSD counting partition over the top `j`
+still-undetermined bits, `Pi'` is the same operator restricted to the
+remaining low bits (the *reduced* refinement — the top `j` bits are equal
+within a bucket by construction, so re-scanning them orders nothing), and
+`⊎` is ordered concatenation with the usual counting-sort offsets. One
+level of recursion suffices at the sizes this library targets; buckets
+below a small cutoff use a stable insertion sort instead of paying a full
+histogram clear.
+
+**Stability** follows by the same induction as §4.2 one level higher: a
+stable coarse partition composed with per-bucket-stable refinements is
+stable. **Exactness** is untouched — the composition is a wrapper around
+the proven base kernel, and the dispatch between flat and two-level paths
+(`monotonic_order_argsort_path`) may change speed only, never results;
+this is checked bit-for-bit against independent stable references on
+adversarial shapes (all-equal, single-hot-bucket, duplicate-heavy,
+descending, NaN-bearing) in `test_core.c` and the Python suite, under
+ASAN/UBSAN.
+
+Two implementation facts matter as much as the asymptotics
+(EPIC_SORT_PERFORMANCE.md §11-12, EPIC_CACHE_AWARE_KERNELS.md):
+
+1. For the argsort kernels the two-level form additionally eliminates the
+   flat path's per-pass *indirect gather* `keys[src[i]]` by carrying keys
+   next to indices through the partition — on this development machine
+   that was worth more than the locality argument itself (2-7x measured).
+2. All `O(N)` state lives in the caller-provided output/workspace buffers;
+   the earlier prototype's per-call buffer allocation was itself a
+   measurable cost regime (misdiagnosed for a while as an algorithmic
+   "dip" — it was mmap/page-fault cost, not the algorithm).
+
 ### 5.5 GIL release across concurrent Python threads
 
 The Python layer loads the native library with `ctypes.CDLL` (not

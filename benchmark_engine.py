@@ -152,6 +152,29 @@ def section_size_scaling(rng: np.random.Generator) -> None:
 
 
 # --------------------------------------------------------------------------
+# C2. Argsort size scaling: the two-level kernel's headline path (it also
+#     builds every OrderIndex). Competitor is NumPy's stable argsort, the
+#     matching-contract baseline.
+# --------------------------------------------------------------------------
+def section_argsort_scaling(rng: np.random.Generator) -> None:
+    section("C2. Size scaling, int64 stable argsort (warmed Order vs NumPy)")
+    rows = []
+    for n in (1_000, 10_000, 100_000, 1_000_000, 10_000_000):
+        values = rng.integers(-(1 << 62), 1 << 62, size=n, dtype=np.int64)
+        engine = Order()
+        engine.reserve(n)
+        engine_time = measured(lambda: engine.argsort(values), repeat=5 if n < 10**7 else 3)
+        numpy_time = measured(lambda: np.argsort(values, kind="stable"),
+                              repeat=5 if n < 10**7 else 3)
+        engine.argsort(values)
+        kernel = engine.last_plan.kernel if engine.last_plan else "?"
+        rows.append([f"{n:,}", ms(engine_time), ms(numpy_time),
+                     ratio(engine_time, numpy_time), kernel])
+    table(["N", "Order.argsort (warmed)", "np.argsort stable", "Order/NumPy",
+           "kernel"], rows)
+
+
+# --------------------------------------------------------------------------
 # D. Distribution shapes at fixed N: ascending, reverse, uniform, skewed,
 #    duplicate-heavy -- exercises the exact fast paths in monotonic_order.c.
 # --------------------------------------------------------------------------
@@ -738,25 +761,50 @@ def main() -> None:
     print(f"Environment: NumPy {np.__version__}; Python {platform.python_version()}; "
           f"{cpu_count} logical CPUs; median of {REPEAT} warmed calls unless noted.")
 
-    section_core(rng, n=1_000_001, k=1_000)
+    # Optional CLI filter: `benchmark_engine.py A C2 H` runs only those
+    # sections (used to compose the report from a default build for the
+    # shipped serial path and an OpenMP build for the parallel sections).
+    import sys
+    only = {token.upper() for token in sys.argv[1:]}
+
+    def wanted(letter: str) -> bool:
+        return not only or letter in only
+
+    if wanted("A"):
+        section_core(rng, n=1_000_001, k=1_000)
     # Runs early, deliberately: this section's fresh subprocesses are
     # sensitive to machine load, and sections B/G below sustain several
     # minutes of heavy computation (up to N=1e7) that can thermally throttle
     # or otherwise degrade a shared machine by the time later sections run
     # -- see the note printed after this section's table.
-    section_thread_fairness(n=1_000_001)
-    section_size_scaling(rng)
-    section_distribution_shapes(rng, n=1_000_000)
-    section_composite_and_uuid(rng, n=200_000)
-    section_strings(rng, n=100_000)
-    section_object_extractors(rng, n=50_000)
-    section_repeated_queries(rng, n=1_000_000, repeats=1001)
-    section_spatial(rng, n=500_000)
-    section_fitted_planning(rng, n=1_000_000)
-    section_plan_telemetry_overhead()
-    section_parallel_argsort(rng, n=1_000_000)
-    section_gil_release(rng)
-    section_apply_gather(rng, n=1_000_000)
+    if wanted("B"):
+        section_thread_fairness(n=1_000_001)
+    if wanted("C"):
+        section_size_scaling(rng)
+    if wanted("C2"):
+        section_argsort_scaling(rng)
+    if wanted("D"):
+        section_distribution_shapes(rng, n=1_000_000)
+    if wanted("E"):
+        section_composite_and_uuid(rng, n=200_000)
+    if wanted("F"):
+        section_strings(rng, n=100_000)
+    if wanted("G"):
+        section_object_extractors(rng, n=50_000)
+    if wanted("H"):
+        section_repeated_queries(rng, n=1_000_000, repeats=1001)
+    if wanted("I"):
+        section_spatial(rng, n=500_000)
+    if wanted("J"):
+        section_fitted_planning(rng, n=1_000_000)
+    if wanted("K"):
+        section_plan_telemetry_overhead()
+    if wanted("L"):
+        section_parallel_argsort(rng, n=1_000_000)
+    if wanted("M"):
+        section_gil_release(rng)
+    if wanted("N"):
+        section_apply_gather(rng, n=1_000_000)
 
 
 if __name__ == "__main__":
