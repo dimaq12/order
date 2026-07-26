@@ -1,18 +1,28 @@
 # MonotonicOrder: Mathematical Specification
 
-This document defines the exact operator implemented by `monotonic-order`, separates
-its exact and approximate parts, and records its algebraic, numerical and
-information-theoretic contracts.
+This document defines the operator system implemented by `monotonic-order`,
+separates its exact and approximate parts, and records its algebraic, numerical
+and information-theoretic contracts.
 
-The package contains **two distinct operators**:
+The package exposes one compositional runtime engine, `Order`, with two
+mathematical components:
 
 1. a compact projection of an empirical distribution onto `K+1` quantile
    knots and a small set of exact statistics;
-2. an exact stable order operator on arbitrary new IEEE-754 `float64` arrays.
+2. an exact stable order operator over values with a declared monotonic codec.
 
-The fitted distribution is not used to sort new arrays. The two operators are
-packaged together because they expose complementary order information, not
-because sorting is learned from the training distribution.
+The composition is
+
+\[
+\operatorname{Order}
+=\operatorname{Gather}\circ\Pi\circ\operatorname{Plan}\circ\kappa,
+\]
+
+where `kappa` maps semantic values to monotonic key words, `Plan` chooses an
+exact execution path, `Pi` constructs a stable permutation, and `Gather`
+applies it to a payload. A fitted distribution may inform `Plan`; it never
+defines correctness. The same engine can also materialize an `OrderIndex` for
+exact repeated queries over one dataset snapshot.
 
 ## 1. Domain and notation
 
@@ -179,6 +189,10 @@ The persistent C state contains a fixed header and `K+1` doubles:
 independent of training size `N`. With `K=256` the measured state is 2,128
 bytes.
 
+A fitted runtime `Order` currently mirrors those `K+1` knots in a read-only
+Python `ReferenceProfile` so the planner can inspect probability plateaus.
+This adds another `8(K+1)` bytes plus a small header and remains `Theta(K)`.
+
 Construction currently uses comparison sorting:
 
 \[
@@ -340,6 +354,58 @@ preserves global stability.
 
 OpenMP changes execution strategy, not the mathematical output.
 
+The same per-thread-histogram technique now also drives the *index*-producing
+kernels `monotonic_order_argsort_u64`/`monotonic_order_lexargsort_u64` above
+their own size threshold (`radix_parallel_threads`, 262,144 elements),
+extending a scheme that previously only accelerated the direct *value* sort.
+Each worker's histogram pass counts digit occurrences over `keys[src[i]]` for
+its slice of the *index* array (not the raw keys directly, since indices may
+already be partially permuted by an earlier pass); the same worker-ordered
+prefix sum preserves stability identically to the single-threaded case.
+Bit-for-bit agreement with an independent stable reference is checked for
+both the direct-value and index-producing parallel paths (`test_core.c`,
+ASAN/UBSAN-checked, and
+`tests/test_package.py::test_large_scale_parallel_argsort_matches_stable_reference`).
+*Correctness* of the parallel path is therefore established independent of
+hardware; *speed* is not — `ORDER_ENGINE_RESULTS.md` ("Parallel performance
+is unreliable on this machine") records the same properly-pinned
+configuration producing both a ~1.6x speedup and a ~1.6x slowdown over
+single-threaded NumPy across different runs on one shared development
+container, root cause undetermined. Do not treat any specific parallel
+speedup multiplier in this repository's documentation as a portable
+guarantee; the stable/reproducible finding is that unbound OpenMP threads
+(no `OMP_PROC_BIND`/`OMP_PLACES`) are never an improvement, because the
+barrier-synchronized passes above stall on whichever worker the OS schedules
+last each pass.
+
+### 5.5 GIL release across concurrent Python threads
+
+The Python layer loads the native library with `ctypes.CDLL` (not
+`ctypes.PyDLL`) and declares full `argtypes`/`restype` on every entry point.
+`ctypes` releases the GIL around every `CDLL` foreign call by default, so one
+Python thread's native radix pass runs with the interpreter lock free for the
+duration of that call; a second Python thread can execute Python bytecode, or
+enter its own native call, concurrently. `OrderRuntime` additionally holds a
+Python-level lock around calls that touch its reusable scratch buffers, so
+sharing one `OrderRuntime` across threads (`Order(runtime=shared)`)
+correctly serializes only the native calls that would otherwise race on that
+buffer (`test_runtime_can_be_shared_and_serializes_native_workspace`) — it
+does not by itself demonstrate GIL release, since the lock alone would
+serialize those calls even with the GIL held throughout.
+
+Independent `Order` instances (the default; each owns its own `OrderRuntime`
+and lock) have no such shared state, so their native calls are free to
+overlap. `test_native_calls_release_the_gil_for_real_multicore_speedup`
+measures wall-clock time for the same workload run serially versus across
+four threads with four independent engines, on an input below the OpenMP
+parallel-argsort threshold so the effect measured is thread-level GIL
+release, not the intra-call OpenMP parallelism from §5.4. Measured on a
+32-core development machine: ~7x wall-clock speedup with 4 threads (serial
+0.127s vs. concurrent 0.018s) — a GIL-held native call could not exceed
+roughly 1x here, so this is direct evidence of real concurrent native
+execution, not scheduling noise. The test asserts a conservative >1.8x floor
+to stay robust on shared/noisy CI hardware.
+
 ## 6. Derived exact array operators
 
 All array methods below operate on the supplied array, not on discarded
@@ -366,9 +432,64 @@ key equality:
 
 ### `bottom_k(a)` and `top_k(a)`
 
-Both currently perform a full exact sort and slice the result. `top_k`
-explicitly excludes NaNs. Their current cost is therefore `Theta(N)`, not the
-expected `O(N log k)` heap or selection bound.
+For fixed-width monotonic keys, MSD radix selection first identifies the
+boundary key. A stable scan retains every strictly better key plus the required
+prefix of boundary-equal keys, then LSD radix sorts only those `k` indices.
+Thus the result agrees with the corresponding prefix of full stable ordering
+without materializing an `N`-element output permutation. The reusable scratch
+remains `O(N)` and the returned permutation is `O(k)`. Variable-width strings
+currently perform a full stable sort and slice.
+
+`bottom_k` returns stable ascending order. `top_k` applies descending key
+encoding first and therefore returns stable descending order while preserving
+the independently requested null policy.
+
+### `select(a,r)` and `median(a)`
+
+For fixed-width monotonic words, exact selection uses most-significant radix
+filtering. At each digit it retains only the bucket containing rank `r`.
+Filtering preserves source order, so after the final word equal complete keys
+remain in their original order and the selected labelled payload agrees with
+full stable argsort. The worst case remains linear in `N` for fixed word count,
+uses one reusable `N`-index workspace and returns no `N`-element permutation.
+
+`median(a, method="lower"|"higher")` chooses the corresponding middle rank.
+For arbitrary objects it is an order statistic, not an arithmetic average.
+Variable-width strings currently fall back to a complete stable permutation.
+
+When a fitted reference profile contains a quantile plateau wider than the
+configured atom threshold, the planner may propose its value as a selection
+pivot. A native probe counts keys strictly better than and equal to that pivot
+in the newly supplied array. It returns directly only if rank `r` is proven to
+lie inside the new equality class; otherwise ordinary exact radix selection
+runs. Therefore a reference hit can reduce work on duplicate-heavy data, while
+distribution drift changes performance and telemetry but never the result.
+
+For a continuous fitted profile, the planner may instead propose neighboring
+quantile knots around the requested probability. A native scan measures the
+actual count preceding that interval and materializes candidate indices only
+inside it. Selection proceeds on those candidates only when the measured
+global rank lies inside the interval; otherwise the universal path runs.
+
+The interval drift score is
+
+\[
+D=|p_{\rm before}^{\rm observed}-p_{\rm before}^{\rm fitted}|
+ +|p_{\rm interval}^{\rm observed}-p_{\rm interval}^{\rm fitted}|.
+\]
+
+Individual misses always fall back exactly. After a configured number of
+consecutive misses the runtime disables further fitted probes, preventing a
+persistently shifted workload from repeatedly paying failed-probe overhead.
+`reset_planner()` re-enables them. A later successful probe resets the
+consecutive-miss counter.
+
+### `minmax(a)`
+
+Fixed-width scalar or lexicographic keys are scanned once. The result is the
+first and last endpoint of the declared stable order, including its explicit
+null placement. This distinction matters for labelled records with duplicate
+extreme keys.
 
 ### `count_between(a,lo,hi)`
 
@@ -428,21 +549,39 @@ Q_{ca+d}(u)=cQ_a(u)+d,
 
 ## 8. Warmed-object semantics
 
-Fitting `MonotonicOrder(reference)` produces immutable statistics and quantile
-knots for **that reference sample**. After fitting:
+Fitting `Order(reference)` creates a runtime engine and an attached
+`MonotonicOrder` projection containing immutable statistics and quantile knots
+for **that reference sample**. Constructing `MonotonicOrder(reference)`
+directly remains the compact-model compatibility API. After fitting:
 
 - `min`, `max`, quartiles, median, IQR and MAD are immediate stored reads;
 - `rank` and `quantile` query the compressed reference model;
-- `sort(new_array)` exactly sorts any new `float64` array;
+- the same runtime engine dispatches exact ordering of later supported keys;
 - the reference model is not automatically updated by new arrays;
-- the reference distribution does not make radix sorting exact or fast—the
-  universal key transform does.
+- the reference distribution does not make ordering exact—the monotonic codec
+  and verified kernel do;
+- an `OrderIndex` may retain keys and a permutation for one dataset, trading
+  `O(N)` storage for fast exact repeated order-statistic queries.
 
-Thus “warming” has two meanings that must not be conflated:
+Thus “warming” has four meanings that must not be conflated:
 
 1. statistical warming: reference summaries have already been computed;
-2. machine warming: code pages, allocator, caches and OpenMP workers have
-   already been initialized before a benchmark sample.
+2. runtime warming: a grow-only `OrderRuntime` workspace has reached the
+   required high-water capacity and can be reused by later native calls;
+3. machine warming: code pages, allocator, caches and OpenMP workers have
+   already been initialized before a benchmark sample;
+4. dataset indexing: exact `O(N)` order state has been retained for reuse.
+
+Runtime workspace reuse removes repeated native scratch allocation, not the
+returned result allocation or domain-specific key materialization. Calls on a
+shared runtime are serialized while touching its buffers, so reuse cannot
+introduce a workspace race.
+
+`OrderPlan.reference_used`, `reference_hit` and `fallback_used` make fitted
+planning observable. A fitted hint is not an assertion about later data: every
+successful shortcut proves its precondition against that later input.
+`drift_score` and `drifted` expose continuous interval disagreement, while
+`Order.planner_stats` records accumulated hits, misses and deactivation state.
 
 NumPy can also provide `O(1)` reads if an application manually caches every
 desired statistic. MonotonicOrder packages a specific immutable cache together
@@ -486,10 +625,12 @@ read the new data again.
 | `quantile(j/K)` | fitted reference | exact stored knot |
 | arbitrary `quantile(u)` | fitted reference | piecewise-linear approximation |
 | `rank(y)` / `rank_array` | fitted reference | monotone compressed coordinate |
-| `sort` / `sort_reverse` | supplied array | exact declared total order |
+| `sort` (`descending=True` for reverse) | supplied array | exact declared total order |
 | `is_sorted` | supplied array | exact |
 | `unique` | supplied array | exact key-equivalence classes |
-| `top_k` / `bottom_k` | supplied array | exact after full sort |
+| `top_k` / `bottom_k` | supplied keys/payload | exact stable partial order |
+| `select` / `median(lower,higher)` | supplied keys/payload | exact stable order statistic |
+| `minmax` / `minimum` / `maximum` | supplied keys/payload | exact stable endpoints |
 | `count_between` | supplied array | exact numeric interval count |
 | statistics of a later array | later array | not cached unless a new model is fitted |
 
@@ -498,18 +639,29 @@ read the new data again.
 The mathematical objects map to Python as follows:
 
 ```python
-from monotonic_order import MonotonicOrder, sort
+from monotonic_order import Order, MonotonicOrder
 
-model = MonotonicOrder(reference, n_bins=K)  # P_K(mu_N)
+engine = Order.fit(reference, n_bins=K)      # runtime composition
+model = engine.model                         # P_K(mu_N)
 model.quantile(u)                         # Q_hat_K(u)
 model.rank(y)                             # F_hat_K(y)
 model.median                              # exact cached Q_N(1/2)
-sort(values)                              # S_N(values)
+engine.argsort(keys)                      # Pi_kappa(keys)
+engine.sort(payload, keys=keys)           # Order_kappa(payload)
+engine.index(payload, keys=keys)          # I_kappa(payload)
+engine.explain(keys)                      # inspect kappa and Plan
+
+index = engine.index(payload, keys=keys, level="aggregates")
+index.inverse_permutation                 # Pi_kappa^{-1}(payload), section 12.4
+index.runs                                # R, section 12.4
+index.between(lo, hi)                     # A, section 12.4
+engine.quantile_partition_sort(values)    # prototype, section 12.6
+Order(record_plan=False)                  # skip OrderPlan cost, section 12.5
 ```
 
 The C API in `monotonic_order.h` exposes the same core without requiring Python.
 
-## 12. Monotonic-key permutation extension
+## 12. Monotonic-key engine
 
 Version 0.3 exposes the key-level operator underlying ordering. For a payload
 sequence `z` and a supported monotonic key sequence `kappa(z)`, define
@@ -542,7 +694,21 @@ Arbitrary Python payloads are supported by materializing one supported key per
 object; no Python comparator runs inside the native radix passes.
 
 Multiple fields can be composed by stable multiword radix passes. Enum ranks
-are explicit integers.
+are explicit integers. A NumPy structured-dtype array or a dict of
+equal-length columns is accepted anywhere a composite key is: both are
+normalized (`_normalize_keys`) to the same tuple-of-one-dimensional-fields
+representation, most-significant field first, before dispatch — this is a
+notational convenience over the composite operator above, not a distinct
+codec.
+
+`OrderCodec` (the `encode: keys -> EncodedKeys` interface in section "Public
+API direction" of the epic) makes `kappa` itself extensible: Morton and
+Hilbert spatial encoding (below) are exposed as `MortonOrderCodec`/
+`HilbertOrderCodec`, producing a single `uint64` word with `exact=False` and
+quantization-loss metadata (bits, clipped-coordinate count, bounds), so
+spatial ordering runs through the same `argsort`/`sort`/`select`/`index`
+machinery — and the same auditable `OrderPlan` — as every scalar domain,
+rather than a parallel code path.
 
 For a point `x` inside explicit axis bounds, Morton encoding first quantizes
 each coordinate to
@@ -594,6 +760,141 @@ stronger traversal locality is not a metric isometry and does not preserve all
 nearest-neighbor relations. It also performs more work than Morton's
 vectorizable bit interleaving; the benchmark therefore reports locality and
 encoding time as separate objectives.
+
+### 12.2 Ownership and mutation contract
+
+`Order` and `OrderIndex` retain object references, not deep copies, except
+where exactness would otherwise be silently violated:
+
+- `Order.argsort`/`sort`/`select`/`median`/`minmax`/`bottom_k`/`top_k` are
+  stateless per call: every returned array is freshly allocated and owned by
+  the caller. They read the supplied keys/payload once during the call and
+  retain nothing afterward.
+- `Order.index(payload, keys=...)` takes an explicit private copy of the
+  *materialized keys* (`_snapshot_keys`), because `OrderIndex` answers
+  repeated exact queries against that specific snapshot; mutating the
+  original key array after indexing must not change already-computed exact
+  order statistics. It does **not** copy `payload`: `OrderIndex.payload` is
+  the same object the caller passed in. Gathers (`.ordered()`, `.select()`,
+  `.top_k()`, `.between()`, ...) read `payload` at query time through the
+  retained permutation, so mutating a mutable NumPy `payload` in place after
+  indexing is visible on the next query, exactly like any other live Python
+  reference. Rebuild the index (or pass an explicit copy as `payload`) if
+  isolation from later payload mutation is required.
+- `EncodedKeys.source` and `OrderPlan` are diagnostic snapshots returned by
+  `Order.explain()`/`Order.encode()`/`Order.last_plan` for inspection; they
+  may alias the caller's input array when no transformation was needed
+  (`np.ascontiguousarray` is a no-op on already-contiguous input) and are not
+  meant to be retained across further mutation of that input.
+- `OrderRuntime` workspace buffers (`_index_workspace`, `_float_workspace`)
+  are never the array returned to the caller; every public result is copied
+  out of the reusable scratch buffer before it is returned, so sharing one
+  `OrderRuntime` across concurrent `Order` instances (`Order(runtime=...)`)
+  cannot leak scratch state into a caller's result, only serialize concurrent
+  native calls through the runtime's lock (see phase 3, GIL-release note).
+
+### 12.3 Decision: Python-owned workspace, not a native engine handle
+
+The epic's phase 3 lists "move workspace ownership into a native engine
+handle if profiling justifies removing the Python owner" as a candidate.
+Profiling does not justify it, so this is a recorded decision, not a
+deferred task:
+
+- The reusable buffers (`OrderRuntime._index_workspace`/`_float_workspace`)
+  are already grow-only NumPy arrays passed to native code as raw pointers
+  through `ctypes.ndpointer` — there is no marshaling/copy cost a native
+  handle would remove; `ORDER_ENGINE_RESULTS.md` shows warmed repeated calls
+  already allocate no additional `O(N)` scratch once capacity is reached.
+- §5.5 shows the GIL is released per native call regardless of who owns the
+  backing memory (a property of `ctypes.CDLL`, not of buffer ownership), so
+  moving ownership to native code would not unlock additional concurrency
+  that Python-owned buffers block today.
+- A native handle would reintroduce exactly the manual lifecycle burden
+  (`create`/`destroy`, use-after-free risk, no GC backstop) that
+  `MonotonicOrder`'s native handle already carries and that `OrderRuntime`
+  deliberately avoided by staying plain NumPy + a Python lock (§12.2).
+- The measured per-call overhead that *is* addressable (`Order(record_plan=
+  False)`, §12.5 below) is dominated by `OrderPlan` dataclass construction,
+  not workspace pointer handoff — fixing that captures the available win
+  without the added ownership/safety complexity.
+
+This may be revisited if a future workload's profile isolates numpy-side
+bookkeeping (dtype/contiguity checks, `ndpointer` argtype validation) as a
+distinct bottleneck from dispatch overhead — no such workload has been
+measured.
+
+### 12.4 `OrderIndex` retained exact state
+
+Extending the index operator from EPIC_ORDER_ENGINE.md section 4, the full
+retained state is
+
+\[
+\mathcal I_\kappa(x)=(\kappa(x),\ \Pi_\kappa(x),\ \Pi_\kappa^{-1}(x),\ R,\ A),
+\]
+
+where `kappa(x)` is a private copy of the materialized keys (§12.2),
+`Pi_kappa(x)` the stable ascending permutation, and:
+
+- `Pi_kappa^{-1}(x)` (`OrderIndex.inverse_permutation`): for each payload
+  position, its ascending rank, computed in `O(N)` by scatter
+  (`inverse[permutation] = arange(N)`) rather than a second sort.
+- `R` (`OrderIndex.runs`, a `RunMetadata`): equal-key run boundaries over the
+  ascending permutation, `R=(b_0,\dots,b_m)` with `b_0=0`, `b_m=N`, and every
+  `[b_i,b_{i+1})` a maximal run of encoded-word-equal keys. The stable
+  *descending* view (`ordered(descending=True)`, `top_k`) is derived from `R`
+  without a second full sort: reverse `Pi_kappa(x)` wholesale (correct
+  run *order*, since it puts the largest-key run first), then reverse each
+  run's slice of the result back (restores each run's original relative
+  input order — the definition of "stable" applies to descending order too,
+  not just ascending). This is `O(N+|R|)`, not a second `O(N log N)`/radix
+  pass.
+- `A` (`OrderIndex.between`): exact range count and gather for a scalar,
+  one-dimensional key domain, via one `O(log N)` `searchsorted` into the
+  cached sorted key array (`Pi_kappa(x)` applied to `kappa(x)`) plus an
+  `O(M)` gather of the `M` matches. Composite/multi-dimensional keys are out
+  of scope for `A` (no single total order over a range is implied).
+
+`Order.index(..., level=...)` controls only what is built *eagerly* at
+construction (`"permutation"` -> just `kappa(x)`/`Pi_kappa(x)`;
+`"bidirectional"` adds `Pi_kappa^{-1}`; `"runs"` adds `R`; `"aggregates"`
+adds the cached sorted-key array `A` depends on) — every field is still
+computed and cached lazily on first access regardless of level, so `level`
+is a construction-time cost/eagerness knob, not a feature gate.
+
+### 12.5 Plan telemetry as an optional cost
+
+`OrderPlan` construction is `O(1)` but not free — a ~15-field frozen
+dataclass built and (by default) published to `Order.last_plan` on every
+`argsort`/`select`/`sort`/`minmax`/`bottom_k`/`top_k`/`index` call. For
+inputs large enough that native `O(N)` work dominates this is immaterial;
+for tiny, high-call-rate hot loops it is a measurable fraction of total call
+cost (§13 section J). `Order(record_plan=False)` skips the *construction*
+entirely for the leaf operations (`argsort`, `select`, `minmax`,
+`bottom_k`/`top_k`, direct-float `sort`) where nothing else depends on the
+result; `index`/generic `sort` still build the real plan internally even
+with `record_plan=False`, because `OrderIndex.plan` is part of that
+object's own returned state, not transient per-call telemetry — only
+`Order.last_plan`'s publication is skipped for those two.
+
+### 12.6 Quantile-partition-sort prototype (not yet competitive)
+
+`Order.quantile_partition_sort` is the Phase 5 roadmap's "quantile-guided
+partition followed by exact per-partition ordering," applied to a full
+`float64` sort rather than a single-rank probe. For `B` buckets over the
+fitted range `[\hat\imath_0,\hat\imath_K]=(\text{knots}[0],\text{knots}[-1])`,
+each finite element `v` is assigned bucket
+`\lfloor (v-\hat\imath_0)/(\hat\imath_K-\hat\imath_0)\cdot B\rfloor`
+(clamped to `[0,B)`) — `O(1)` vectorized arithmetic, not a per-element
+search. Exactness does not depend on `B` or on how evenly populated the
+buckets are: every element lands in exactly one bucket, buckets are
+processed in ascending order, and each bucket's contents are sorted exactly
+by the same native kernel `Order.sort` uses, so concatenation is exactly
+sorted by construction regardless of drift or skew (only balance, hence
+performance, degrades under those). §13 section I records this prototype
+losing to the direct single-call kernel by 2-3x at every measured `B`,
+root-caused to `B` separate native FFI calls plus surrounding NumPy
+bookkeeping outweighing the reduced per-bucket digit-pass work — an
+unresolved, explicitly reported negative result, not a claimed win.
 
 ## 13. Benchmark interpretation
 

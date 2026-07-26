@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from monotonic_order import MonotonicOrder
+from monotonic_order import MonotonicOrder, Order
 
 
 class MonotonicOrderTests(unittest.TestCase):
@@ -61,11 +61,11 @@ class MonotonicOrderTests(unittest.TestCase):
         ]
         for x in arrays:
             with self.subTest(size=x.size):
-                self.assertSameFloatOrder(MonotonicOrder.sort(x), np.sort(x, kind="stable"))
+                self.assertSameFloatOrder(Order().sort(x), np.sort(x, kind="stable"))
 
     def test_ieee_edges_and_nan_policy(self):
         x = np.array([np.nan, 0.0, -0.0, np.inf, -np.inf, -1.0, 1.0, np.nan])
-        got = MonotonicOrder.sort(x)
+        got = Order().sort(x)
         expected = np.sort(x, kind="stable")
         self.assertSameFloatOrder(got, expected)
         self.assertTrue(MonotonicOrder.is_sorted(got))
@@ -74,13 +74,14 @@ class MonotonicOrderTests(unittest.TestCase):
     def test_unique_and_k(self):
         x = np.array([3.0, 1.0, 3.0, 2.0, -0.0, 0.0])
         self.assertTrue(np.array_equal(MonotonicOrder.unique(x), np.array([-0.0, 0.0, 1.0, 2.0, 3.0])))
-        self.assertTrue(np.array_equal(MonotonicOrder.bottom_k(x, 2), np.sort(x, kind="stable")[:2]))
-        self.assertTrue(np.array_equal(MonotonicOrder.top_k(x, 2), np.array([3.0, 3.0])))
+        self.assertTrue(np.array_equal(Order().bottom_k(x, 2), np.sort(x, kind="stable")[:2]))
+        self.assertTrue(np.array_equal(Order().top_k(x, 2), np.array([3.0, 3.0])))
 
     def test_ranges_and_reverse(self):
         x = np.array([5.0, 1.0, 3.0, 2.0, 4.0])
         self.assertEqual(MonotonicOrder.count_between(x, 2.0, 4.0), 3)
-        self.assertTrue(np.array_equal(MonotonicOrder.sort_reverse(x), np.array([5., 4., 3., 2., 1.])))
+        self.assertTrue(np.array_equal(Order().sort(x, descending=True),
+                                       np.array([5., 4., 3., 2., 1.])))
 
     def test_invalid_training(self):
         with self.assertRaises(ValueError):

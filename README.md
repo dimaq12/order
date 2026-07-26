@@ -25,8 +25,10 @@ moving arbitrary payload objects inside the native kernel.
 | Read next | Contents |
 |---|---|
 | [Theory](THEORY.md) | Mathematical contracts, exactness boundaries and proofs |
-| [Monotonic-key epic](EPIC_MONOTONIC_KEYS.md) | Supported domains and remaining roadmap |
-| [Benchmarks](ARGSORT_RESULTS.md) | Reproducible performance measurements |
+| [Monotonic-key epic](EPIC_MONOTONIC_KEYS.md) | Historical record of the pre-`Order` delivery (superseded) |
+| [Order-engine epic](EPIC_ORDER_ENGINE.md) | Unified runtime, indexing and delivery plan |
+| [Order engine results](ORDER_ENGINE_RESULTS.md) | Reproducible performance measurements |
+| [Migration guide](MIGRATION.md) | Mapping from the removed standalone helpers to `Order` |
 | [Changelog](CHANGELOG.md) | Release history |
 | [Contributing](CONTRIBUTING.md) | Development and verification workflow |
 
@@ -37,8 +39,11 @@ The complete mathematical specification, proofs of the radix ordering
 contract, approximation boundary and warmed-object semantics are in
 [THEORY.md](THEORY.md).
 
-The monotonic-key roadmap, shipped phases and remaining arbitrary-payload work
-are tracked in [EPIC_MONOTONIC_KEYS.md](EPIC_MONOTONIC_KEYS.md).
+[EPIC_MONOTONIC_KEYS.md](EPIC_MONOTONIC_KEYS.md) is the historical record of
+the pre-`Order` delivery; its standalone-function API surface (`radix_argsort`,
+`order_by`, `sort`, ...) has since been removed in favor of `Order` — see
+[MIGRATION.md](MIGRATION.md). The current roadmap is
+[EPIC_ORDER_ENGINE.md](EPIC_ORDER_ENGINE.md).
 
 ## Mathematical contract
 
@@ -78,7 +83,7 @@ all array operations (`sort`, `unique`, `top_k`, `bottom_k`, `count_between`,
 From the latest tagged release:
 
 ```bash
-python -m pip install "monotonic-order @ git+https://github.com/dimaq12/monotonic-order.git@v0.7.0"
+python -m pip install "monotonic-order @ git+https://github.com/dimaq12/monotonic-order.git@v1.0.0"
 ```
 
 For local development:
@@ -102,7 +107,7 @@ one wheel can serve multiple CPython versions on the same platform.
 
 ### Migrating from IdealOrder 0.6
 
-Use `monotonic_order` and `MonotonicOrder` in new code. Version 0.7 keeps
+Use `monotonic_order` and `MonotonicOrder` in new code. Versions 0.7+ keep
 `ideal_order` and `IdealOrder` as compatibility aliases, but the canonical
 distribution and native C symbols have changed:
 
@@ -117,66 +122,213 @@ from monotonic_order import MonotonicOrder
 For C callers, include `monotonic_order.h`. The compatibility
 `ideal_order.h` maps old source names to the new API when recompiling.
 
+### Migrating from standalone helpers to `Order`
+
+`radix_argsort`, `radix_lexargsort`, `order_by`, the module-level `sort`/
+`sort_reverse`/`bottom_k`/`top_k` facade functions, and the corresponding
+`MonotonicOrder.sort`/`.sort_reverse`/`.bottom_k`/`.top_k` static methods have
+been **removed** — `Order` is now the single entry point for ordering, with
+no separate duplicate API. See [MIGRATION.md](MIGRATION.md) for the full
+function-by-function mapping. `MonotonicOrder.is_sorted`/`.unique`/
+`.count_between`/`.exact_quantile` and the reference-model statistics
+(`.median`, `.rank`, `.quantile`, ...) are unaffected — they have no `Order`
+duplicate and remain first-class API.
+
 ## Use
 
 ```python
 import numpy as np
-from monotonic_order import MonotonicOrder, sort
+from monotonic_order import Order
 
 training = np.random.default_rng(1).normal(size=1_000_000)
-with MonotonicOrder(training, n_bins=256) as model:
-    print(model.storage_bytes, model.median, model.rank(0.0))
-
-ordered = sort(np.random.default_rng(2).normal(size=1_000_000))
+with Order.fit(training, n_bins=256) as order:
+    print(order.model.storage_bytes, order.model.median, order.rank(0.0))
+    ordered = order.sort(np.random.default_rng(2).normal(size=1_000_000))
 ```
+
+Build an exact reusable index when several order-statistic queries target the
+same payload snapshot:
+
+```python
+records = [{"name": "c", "score": 2},
+           {"name": "a", "score": 1},
+           {"name": "b", "score": 1}]
+
+order = Order(key=lambda row: np.int64(row["score"]))
+index = order.index(records)
+print(index.minimum, index.median(), index.ordered())
+```
+
+Exact one-shot order statistics do not require a complete permutation for
+fixed-width keys:
+
+```python
+middle = order.select(records, len(records)//2)
+lower_median = order.median(records, method="lower")
+minimum, maximum = order.minmax(records)
+smallest = order.bottom_k(records, 100)
+largest = order.top_k(records, 100)
+print(order.last_plan)
+# minmax: int64 -> native-fused-scalar-minmax (...)
+```
+
+`select` is stable for duplicate keys: it returns the same labelled payload
+that would occupy the requested rank after a complete stable ordering.
+
+For duplicate-heavy reference distributions, repeated quantile knots become
+planner hints:
+
+```python
+order = Order.fit(reference, fitted_atom_threshold=0.10)
+middle = order.median(new_payload, key=lambda row: row.score)
+print(order.last_plan.reference_hit, order.last_plan.fallback_used)
+```
+
+The fitted pivot is checked against `new_payload`. A miss caused by distribution
+drift falls back to universal exact radix selection.
+
+Continuous `float64` references use checked quantile ranges rather than atom
+pivots. Runtime adaptation is observable and resettable:
+
+```python
+print(order.last_plan.drift_score, order.last_plan.drifted)
+print(order.planner_stats)
+order.reset_planner()
+```
+
+The engine exposes the compiled key representation and execution decision:
+
+```python
+encoded = order.encode(np.array([3, 1, 2], dtype=np.int64))
+plan = order.explain(np.array([3, 1, 2], dtype=np.int64))
+print(plan)
+# argsort: int64 -> native-lsd-u64 (exact, stable; N=3; words=1; ...)
+```
+
+After execution, `order.last_plan` records the path that actually ran. Custom
+semantic domains can subclass `OrderCodec` and return explicit `EncodedKeys`.
+`Order.reserve(N)` can preallocate the grow-only native workspace; current
+capacity and growth counts are available through `order.runtime.stats`.
 
 Order arbitrary payloads by one monotonic numeric key per item:
 
 ```python
 import numpy as np
-from monotonic_order import order_by, radix_argsort
+from monotonic_order import Order
 
 records = [{"name": "c", "score": 2},
            {"name": "a", "score": 1},
            {"name": "b", "score": 1}]
 
-ordered = order_by(records, key=lambda row: np.int64(row["score"]))
+order = Order()
+ordered = order.sort(records, key=lambda row: np.int64(row["score"]))
 # a, b, c -- equal score=1 records remain stable
 
 keys = np.array([30, -5, 10], dtype=np.int64)
-permutation = radix_argsort(keys)
+permutation = order.argsort(keys)
 ```
 
-`radix_argsort` supports exact `uint64`, `int64`, `float64`, NumPy
-`datetime64/timedelta64`, and UUID keys. `radix_lexargsort` composes multiple
+`Order.argsort` supports exact `uint64`, `int64`, `float64`, NumPy
+`datetime64/timedelta64`, and UUID keys. `Order.lexargsort` composes multiple
 fields with per-field direction and missing-value policy.
 
-Version 0.4 adds exact variable-length bytes and Unicode ordering, explicit
-normalization/casefold policy, and integer-ranked Enum helpers. For data already
-stored as a concatenated byte blob plus offsets, use `radix_bytes_argsort` to
-avoid Python key-materialization overhead. See [STRING_RESULTS.md](STRING_RESULTS.md).
+Exact variable-length bytes and Unicode ordering are supported, with explicit
+normalization/casefold policy and integer-ranked Enum helpers. For data
+already stored as a concatenated byte blob plus offsets, use
+`radix_bytes_argsort` directly to avoid Python key-materialization overhead.
 
-Version 0.5 adds explicit-bounds Morton 2D/3D encoding. The returned
-`MortonEncoding` includes quantized cells, clipping count and `exact=False` so
-curve ordering cannot be confused with lossless coordinate ordering. See
-[SPATIAL_RESULTS.md](SPATIAL_RESULTS.md).
-
-Version 0.6 adds independently verified Hilbert 2D encoding with the same
-explicit quantization and clipping contract:
+Explicit-bounds Morton 2D/3D and Hilbert 2D spatial-curve encoding are
+supported two ways: the standalone `morton_encode`/`hilbert_encode` (returning
+`MortonEncoding`/`HilbertEncoding` with quantized cells, clipping count and
+`exact=False`), or as codecs plugged directly into the engine:
 
 ```python
-from monotonic_order import hilbert_argsort, hilbert_encode
+from monotonic_order import Order, HilbertOrderCodec
 
-encoded = hilbert_encode(points, bounds=((0, 1), (0, 1)), bits=32)
-permutation = hilbert_argsort(points, bounds=((0, 1), (0, 1)), bits=32)
+order = Order(codec=HilbertOrderCodec(bounds=((0, 1), (0, 1)), bits=32))
+permutation = order.argsort(points)
+plan = order.explain(points)  # auditable: codec, kernel, exact=False
 ```
 
-Hilbert improves consecutive-point locality in the recorded random-cloud
-benchmark, while costing more to encode than Morton. See
-[HILBERT_RESULTS.md](HILBERT_RESULTS.md).
-Measured permutation-only results are recorded in
-[ARGSORT_RESULTS.md](ARGSORT_RESULTS.md). Multi-field results are in
-[LEXARGSORT_RESULTS.md](LEXARGSORT_RESULTS.md).
+Hilbert improves consecutive-point locality over Morton, at a higher encoding
+cost — see `ORDER_ENGINE_RESULTS.md` section H for measured numbers.
+
+## Typing and lifecycle
+
+MonotonicOrder ships [PEP 561](https://peps.python.org/pep-0561/) inline
+type hints (`py.typed`) for every public module. Two conventions are
+intentional, not oversights:
+
+- Fields like `descending`/`nulls` on `OrderCodec.encode`/`Order.argsort`
+  are typed `object` rather than `bool`/`str`. A single call can carry
+  either one scalar value or a per-field sequence for composite keys, so the
+  precise type is validated at runtime (`isinstance` checks that raise
+  `TypeError`/`ValueError`) rather than narrowed statically; narrowing the
+  annotation would make composite calls a type error even though they are
+  supported and tested.
+- `**options: object` forwarding methods (`Order.minimum`/`maximum`,
+  `Order.strings`/`bytes`/`morton_*`/`hilbert_*`) intentionally pass their
+  keyword arguments straight through to the underlying function; the
+  underlying function's own signature is the source of truth for what is
+  accepted.
+
+Object lifecycle:
+
+- `MonotonicOrder` owns a native handle and must be released with `.close()`
+  or a `with MonotonicOrder(...) as model:` block; `__del__` frees it as a
+  backstop, but backstop timing is not guaranteed, so do not rely on it for
+  early release.
+- `Order` owns an `OrderRuntime` (reusable native workspace) and, once
+  warmed via `Order.fit(...)`, a `MonotonicOrder` reference model. It is
+  itself a context manager: `with Order.fit(reference) as engine:` closes
+  the model and clears any workspace it created on exit. If `runtime=` was
+  passed explicitly (a shared `OrderRuntime`), `Order.close()` never clears
+  that shared runtime — only the runtime an `Order` created for itself.
+- The default module-level `monotonic_order.order` instance is intentionally
+  never closed by the library. Do not call `.close()` on it; construct your
+  own `Order()`/`Order.fit(...)` when you need explicit lifecycle control.
+- `OrderRuntime`, `OrderIndex`, `EncodedKeys`, `OrderPlan`, `RunMetadata`,
+  `ReferenceProfile`, `DriftReport`, `PlannerStats`, and `RuntimeStats` hold
+  only NumPy buffers and Python values (no native handles); they need no
+  explicit release and are safe to let the garbage collector reclaim.
+
+See [THEORY.md §12.2](THEORY.md#122-ownership-and-mutation-contract) for the
+companion data-ownership/mutation contract (what is copied vs. referenced).
+
+### Serialization
+
+`pickle` support follows the same live-handle-vs-value-object split as
+lifecycle:
+
+- `MonotonicOrder`, `Order`, `OrderRuntime`, and `OrderIndex` explicitly
+  refuse pickling (`TypeError`) because each references live process state
+  (a native handle, a native workspace, or an object that references one of
+  those). This is a deliberate safety decision, not a missing feature:
+  `MonotonicOrder`'s default pickling used to "succeed" by serializing its
+  raw ctypes pointer *value*, producing a clone that aliased the same native
+  allocation — closing both objects then double-frees it, which reliably
+  crashes the interpreter. Reconstruct these in the target process instead
+  (`MonotonicOrder(data, n_bins)`, `Order(...)`/`Order.fit(...)`,
+  `engine.index(payload, ...)`).
+- `EncodedKeys`, `OrderPlan`, `RunMetadata`, `ReferenceProfile`,
+  `DriftReport`, `PlannerStats`, and `RuntimeStats` are plain frozen
+  dataclasses over NumPy arrays and Python scalars, with no process-specific
+  state; they pickle and unpickle normally, so telemetry, a fitted
+  reference's quantile knots, or an index's run metadata can be persisted or
+  sent across a process boundary independently of the live objects that
+  produced them.
+
+## Wheels
+
+`make wheel` builds a single `abi3` wheel (`monotonic_order-*-cp39-abi3-<platform>.whl`)
+covering every CPython 3.9+ interpreter on the host platform/architecture —
+this has been built and smoke-tested for Linux x86_64 in this repository's
+development environment. `.github/workflows/wheels.yml` runs
+[`cibuildwheel`](https://cibuildwheel.pypa.io/) across Linux (x86_64),
+macOS (x86_64 + arm64), and Windows (AMD64) on tag pushes or manual dispatch,
+building and smoke-testing one wheel per platform the same way, plus an
+`sdist`; those platforms need GitHub's hosted runners to actually execute and
+have not been built or run outside CI.
 
 ## Native development build
 
@@ -184,16 +336,16 @@ Measured permutation-only results are recorded in
 cd MonotonicOrder
 make
 make test
-make asan
-make benchmark
-make benchmark-warmed
-make benchmark-hilbert
+make test-properties  # property/fuzz suite; needs pip install ".[test]"
+make asan              # standalone C API under ASAN/UBSAN
+make asan-python        # the actual Python extension under ASAN/UBSAN
+make benchmark-engine
 ```
 
 For reproducible parallel performance, set `OMP_NUM_THREADS=3`,
 `OMP_PROC_BIND=close`, and `OMP_PLACES=cores` in the process environment.
-`make benchmark` does this automatically. Tune these values for a different
-CPU topology.
+`make benchmark-engine` does this automatically. Tune these values for a
+different CPU topology.
 
 ## Memory
 
@@ -201,7 +353,9 @@ CPU topology.
 - Exact out-of-place sort: one output and one reusable workspace, `16*N` bytes.
 - Bounded-integer fast path may additionally use at most 512 KiB of counts.
 - Construction: temporary `8*N` bytes, released before the constructor returns.
+- `OrderIndex`: retains keys plus a stable permutation, `O(N)`; see
+  `ORDER_ENGINE_RESULTS.md` section G for measured bytes and break-even
+  query counts.
 
-Measured results for the current machine are recorded in [RESULTS.md](RESULTS.md).
-Post-warm statistics and reference-query results are in
-[POST_WARM_RESULTS.md](POST_WARM_RESULTS.md).
+Measured results for the current machine are recorded in
+[ORDER_ENGINE_RESULTS.md](ORDER_ENGINE_RESULTS.md).

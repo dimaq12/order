@@ -52,6 +52,44 @@ MONOTONIC_ORDER_API int monotonic_order_lexargsort_u64(const unsigned long long 
                                                 size_t n_words, size_t n,
                                                 size_t *indices, size_t *workspace);
 
+/* Exact stable order statistics over MS-word-first monotonic key words. */
+MONOTONIC_ORDER_API int monotonic_order_select_lex_u64(const unsigned long long *words,
+                                                size_t n_words, size_t n, size_t rank,
+                                                size_t *index, size_t *workspace);
+MONOTONIC_ORDER_API int monotonic_order_minmax_lex_u64(const unsigned long long *words,
+                                                size_t n_words, size_t n,
+                                                size_t *min_index, size_t *max_index);
+MONOTONIC_ORDER_API int monotonic_order_bottom_k_lex_u64(const unsigned long long *words,
+                                                 size_t n_words, size_t n, size_t k,
+                                                 size_t *indices, size_t *workspace);
+MONOTONIC_ORDER_API int monotonic_order_select_u64(const unsigned long long *keys,
+                                            size_t n, size_t rank, int descending,
+                                            size_t *index, size_t *workspace);
+MONOTONIC_ORDER_API int monotonic_order_select_i64(const long long *keys,
+                                            size_t n, size_t rank, int descending,
+                                            size_t *index, size_t *workspace);
+MONOTONIC_ORDER_API int monotonic_order_minmax_u64(const unsigned long long *keys,
+                                            size_t n, int descending,
+                                            size_t *min_index, size_t *max_index);
+MONOTONIC_ORDER_API int monotonic_order_minmax_i64(const long long *keys,
+                                            size_t n, int descending,
+                                            size_t *min_index, size_t *max_index);
+/* Return 1 only when rank lies in the exact fitted-pivot equality class. */
+MONOTONIC_ORDER_API int monotonic_order_try_select_u64(const unsigned long long *keys,
+                                                size_t n, unsigned long long pivot,
+                                                size_t rank, int descending, size_t *index);
+MONOTONIC_ORDER_API int monotonic_order_try_select_i64(const long long *keys,
+                                                size_t n, long long pivot,
+                                                size_t rank, int descending, size_t *index);
+MONOTONIC_ORDER_API int monotonic_order_try_select_f64(const double *keys,
+                                                size_t n, double pivot,
+                                                size_t rank, int descending, size_t *index);
+MONOTONIC_ORDER_API int monotonic_order_try_select_range_f64(const double *keys,
+                                                size_t n, double lower, double upper,
+                                                size_t rank, int descending,
+                                                size_t *index, size_t *before,
+                                                size_t *candidates, size_t *workspace);
+
 /* Stable lexicographic order for concatenated variable-length byte strings. */
 MONOTONIC_ORDER_API int monotonic_order_argsort_bytes(const unsigned char *data, size_t data_size,
                                                const size_t *offsets, size_t n,

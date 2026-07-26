@@ -3,8 +3,75 @@
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
+
+typedef struct { unsigned long long key; size_t index; } LabeledKey;
+
+static int compare_labeled_key(const void *lhs, const void *rhs) {
+    const LabeledKey *a = (const LabeledKey *)lhs;
+    const LabeledKey *b = (const LabeledKey *)rhs;
+    if (a->key != b->key) return a->key < b->key ? -1 : 1;
+    return a->index < b->index ? -1 : (a->index > b->index ? 1 : 0);
+}
+
+/* Independent O(n log n) stable-by-construction reference: qsort with the
+   original index as an explicit tiebreaker reproduces the same order a
+   stable sort would, without depending on the radix implementation. */
+static void reference_stable_argsort(const unsigned long long *keys, size_t n,
+                                     size_t *out) {
+    LabeledKey *labeled = (LabeledKey *)malloc(n * sizeof(*labeled));
+    assert(labeled != NULL);
+    for (size_t i = 0; i < n; ++i) { labeled[i].key = keys[i]; labeled[i].index = i; }
+    qsort(labeled, n, sizeof(*labeled), compare_labeled_key);
+    for (size_t i = 0; i < n; ++i) out[i] = labeled[i].index;
+    free(labeled);
+}
+
+/* Large-N, duplicate-heavy inputs exercise the OpenMP-parallel radix passes
+   (threshold n >= 262144) and prove they stay bit-identical to an
+   independent stable reference, not just to the serial radix path. */
+static void test_large_scale_parallel_argsort_matches_reference(void) {
+    const size_t n = 300000u;
+    unsigned long long *keys = (unsigned long long *)malloc(n * sizeof(*keys));
+    unsigned long long *words = (unsigned long long *)malloc(2u * n * sizeof(*words));
+    size_t *permutation = (size_t *)malloc(n * sizeof(*permutation));
+    size_t *workspace = (size_t *)malloc(n * sizeof(*workspace));
+    size_t *expected = (size_t *)malloc(n * sizeof(*expected));
+    assert(keys && words && permutation && workspace && expected);
+
+    unsigned long long state = 0x9E3779B97F4A7C15ULL;
+    for (size_t i = 0; i < n; ++i) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        keys[i] = (state >> 33) % 97u; /* small alphabet: many duplicates */
+        words[i] = keys[i] % 5u;             /* most-significant word: coarser */
+        words[n + i] = keys[i];              /* least-significant word: finer */
+    }
+
+    assert(monotonic_order_argsort_u64(keys, n, permutation, workspace));
+    reference_stable_argsort(keys, n, expected);
+    assert(memcmp(permutation, expected, n * sizeof(size_t)) == 0);
+
+    assert(monotonic_order_lexargsort_u64(words, 2u, n, permutation, workspace));
+    /* Independent reference for the two-word lexicographic composite: sort
+       by (words[0], words[1]) with the original index as the final tiebreaker. */
+    {
+        LabeledKey *labeled = (LabeledKey *)malloc(n * sizeof(*labeled));
+        assert(labeled != NULL);
+        for (size_t i = 0; i < n; ++i) {
+            labeled[i].key = words[i] * 100000ULL + words[n + i];
+            labeled[i].index = i;
+        }
+        qsort(labeled, n, sizeof(*labeled), compare_labeled_key);
+        for (size_t i = 0; i < n; ++i) expected[i] = labeled[i].index;
+        free(labeled);
+    }
+    assert(memcmp(permutation, expected, n * sizeof(size_t)) == 0);
+
+    free(keys); free(words); free(permutation); free(workspace); free(expected);
+}
 
 int main(void) {
+    test_large_scale_parallel_argsort_matches_reference();
     const size_t n = 10000u;
     double *x = malloc(n * sizeof(double));
     double *out = malloc(n * sizeof(double));
@@ -25,6 +92,51 @@ int main(void) {
     assert(monotonic_order_argsort_u64(keys, 5u, permutation, index_workspace));
     const size_t expected[] = {1u, 4u, 3u, 0u, 2u};
     for (size_t i = 0; i < 5u; ++i) assert(permutation[i] == expected[i]);
+    size_t scalar_selected = 99u;
+    for (size_t rank = 0u; rank < 5u; ++rank) {
+        assert(monotonic_order_select_u64(keys, 5u, rank, 0,
+                                       &scalar_selected, index_workspace));
+        assert(scalar_selected == expected[rank]);
+    }
+    size_t scalar_min = 99u, scalar_max = 99u;
+    assert(monotonic_order_minmax_u64(keys, 5u, 0, &scalar_min, &scalar_max));
+    assert(scalar_min == 1u && scalar_max == 2u);
+    assert(monotonic_order_try_select_u64(keys, 5u, 3u, 3u, 0, &scalar_selected));
+    assert(scalar_selected == 0u);
+    assert(monotonic_order_try_select_u64(keys, 5u, 3u, 4u, 0, &scalar_selected));
+    assert(scalar_selected == 2u);
+    assert(!monotonic_order_try_select_u64(keys, 5u, 3u, 2u, 0, &scalar_selected));
+    const long long signed_keys[] = {-1, 7, -5, 7, 0};
+    const size_t signed_expected[] = {2u, 0u, 4u, 1u, 3u};
+    for (size_t rank = 0u; rank < 5u; ++rank) {
+        assert(monotonic_order_select_i64(signed_keys, 5u, rank, 0,
+                                       &scalar_selected, index_workspace));
+        assert(scalar_selected == signed_expected[rank]);
+    }
+    assert(monotonic_order_minmax_i64(signed_keys, 5u, 0, &scalar_min, &scalar_max));
+    assert(scalar_min == 2u && scalar_max == 3u);
+    assert(monotonic_order_try_select_i64(signed_keys, 5u, 7, 4u, 0, &scalar_selected));
+    assert(scalar_selected == 3u);
+    const double zero_keys[] = {-0.0, 0.0, -0.0, 1.0};
+    assert(monotonic_order_try_select_f64(zero_keys, 4u, -0.0, 1u, 0,
+                                       &scalar_selected));
+    assert(scalar_selected == 2u);
+    assert(!monotonic_order_try_select_f64(zero_keys, 4u, -0.0, 2u, 0,
+                                        &scalar_selected));
+    const double range_keys[] = {-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0};
+    size_t range_workspace[7];
+    size_t before = 99u, candidates = 99u;
+    assert(monotonic_order_try_select_range_f64(range_keys, 7u, -1.0, 1.0,
+                                             3u, 0, &scalar_selected, &before,
+                                             &candidates, range_workspace));
+    assert(scalar_selected == 3u && before == 2u && candidates == 3u);
+    assert(monotonic_order_try_select_range_f64(range_keys, 7u, 1.0, 2.0,
+                                             1u, 1, &scalar_selected, &before,
+                                             &candidates, range_workspace));
+    assert(scalar_selected == 5u && before == 1u && candidates == 2u);
+    assert(!monotonic_order_try_select_range_f64(range_keys, 7u, 1.0, 2.0,
+                                              0u, 0, &scalar_selected, &before,
+                                              &candidates, range_workspace));
     const unsigned long long words[] = {
         1u, 0u, 1u, 0u, 1u,
         2u, 3u, 1u, 3u, 1u
@@ -32,6 +144,21 @@ int main(void) {
     assert(monotonic_order_lexargsort_u64(words, 2u, 5u, permutation, index_workspace));
     const size_t lex_expected[] = {1u, 3u, 2u, 4u, 0u};
     for (size_t i = 0; i < 5u; ++i) assert(permutation[i] == lex_expected[i]);
+    size_t selected = 99u;
+    for (size_t rank = 0u; rank < 5u; ++rank) {
+        assert(monotonic_order_select_lex_u64(words, 2u, 5u, rank,
+                                           &selected, index_workspace));
+        assert(selected == lex_expected[rank]);
+    }
+    size_t min_index = 99u, max_index = 99u;
+    assert(monotonic_order_minmax_lex_u64(words, 2u, 5u, &min_index, &max_index));
+    assert(min_index == 1u);
+    assert(max_index == 0u); /* first stable occurrence of key (1,2) */
+    for (size_t k = 0u; k <= 5u; ++k) {
+        assert(monotonic_order_bottom_k_lex_u64(words, 2u, 5u, k,
+                                             permutation, index_workspace));
+        for (size_t i = 0u; i < k; ++i) assert(permutation[i] == lex_expected[i]);
+    }
     const unsigned char text[] = {'b', 'a', 'a', 'a', 'b'};
     const size_t offsets[] = {0u, 1u, 2u, 4u, 5u}; /* b, a, aa, b */
     size_t text_permutation[4], text_workspace[4];

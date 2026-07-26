@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "monotonic-order"
-version = "0.7.0"
+version = "1.0.0"
 description = "Stable native radix ordering for monotonic keys and compact quantile models"
 readme = "README.md"
 license = "MIT"
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["sorting", "statistics", "quantiles", "radix-sort", "numpy", "hilbert-curve"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
   "Programming Language :: C",
@@ -25,7 +25,7 @@ classifiers = [
 dependencies = ["numpy>=1.23"]
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+test = ["pytest>=7", "hypothesis>=6"]
 build = ["build>=1", "wheel"]
 
 [project.urls]

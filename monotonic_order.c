@@ -465,6 +465,90 @@ static void radix_argsort_word(const uint64_t *keys, size_t n,
     *destination = dst;
 }
 
+#ifdef _OPENMP
+/* Thread count for a parallel counting-sort pass, or 0 when not worthwhile.
+   Mirrors the threshold/cap heuristic already proven in monotonic_order_sort. */
+static int radix_parallel_threads(size_t n) {
+    if (n < 262144u) return 0;
+    int threads = omp_get_max_threads();
+    if (threads > 16) threads = 16;
+    const int useful = (int)(n / 131072u);
+    if (threads > useful) threads = useful;
+    if (threads < 2) return 0;
+    return threads;
+}
+
+/* One LSD radix argsort word, computed with per-thread histograms. Each
+   worker owns a contiguous, order-preserving slice of the index array; the
+   single-threaded exclusive prefix sum assigns earlier chunks the lower
+   offsets first, so equal-digit indices keep their original relative order
+   exactly as the serial pass does. Bit-identical to radix_argsort_word. */
+static void radix_argsort_word_parallel(const uint64_t *keys, size_t n,
+                                        size_t **source, size_t **destination,
+                                        int threads) {
+    size_t *src = *source;
+    size_t *dst = *destination;
+    size_t *hist = (size_t *)calloc((size_t)threads * RADIX_SIZE, sizeof(size_t));
+    if (hist == NULL) {
+        radix_argsort_word(keys, n, source, destination);
+        return;
+    }
+#pragma omp parallel num_threads(threads) shared(src, dst, keys, hist)
+    {
+        const int tid = omp_get_thread_num();
+        const size_t begin = n * (size_t)tid / (size_t)threads;
+        const size_t end = n * (size_t)(tid + 1) / (size_t)threads;
+        size_t *local = hist + (size_t)tid * RADIX_SIZE;
+        for (unsigned pass = 0u; pass < RADIX_PASSES; ++pass) {
+            const unsigned shift = pass * RADIX_BITS;
+            const size_t buckets = pass == RADIX_PASSES - 1u
+                                     ? ((size_t)1u << (64u - shift)) : RADIX_SIZE;
+            const uint64_t mask = (uint64_t)(buckets - 1u);
+            memset(local, 0, buckets * sizeof(size_t));
+#pragma omp barrier
+            for (size_t i = begin; i < end; ++i) {
+                const size_t digit = (size_t)((keys[src[i]] >> shift) & mask);
+                ++local[digit];
+            }
+#pragma omp barrier
+#pragma omp single
+            {
+                size_t global = 0u;
+                for (size_t b = 0; b < buckets; ++b) {
+                    size_t cursor = global;
+                    size_t total = 0u;
+                    for (int t = 0; t < threads; ++t) {
+                        size_t *cell = hist + (size_t)t * RADIX_SIZE + b;
+                        const size_t count = *cell;
+                        *cell = cursor;
+                        cursor += count;
+                        total += count;
+                    }
+                    global += total;
+                }
+            }
+#pragma omp barrier
+            for (size_t i = begin; i < end; ++i) {
+                const size_t index = src[i];
+                const size_t digit = (size_t)((keys[index] >> shift) & mask);
+                dst[local[digit]++] = index;
+            }
+#pragma omp barrier
+#pragma omp single
+            {
+                size_t *swap = src;
+                src = dst;
+                dst = swap;
+            }
+#pragma omp barrier
+        }
+    }
+    free(hist);
+    *source = src;
+    *destination = dst;
+}
+#endif
+
 int monotonic_order_argsort_u64(const unsigned long long *raw_keys, size_t n,
                             size_t *indices, size_t *workspace) {
     const uint64_t *keys = (const uint64_t *)raw_keys;
@@ -481,6 +565,14 @@ int monotonic_order_argsort_u64(const unsigned long long *raw_keys, size_t n,
 
     size_t *src = indices;
     size_t *dst = workspace;
+#ifdef _OPENMP
+    const int threads = radix_parallel_threads(n);
+    if (threads != 0) {
+        radix_argsort_word_parallel(keys, n, &src, &dst, threads);
+        if (src != indices) memcpy(indices, src, n * sizeof(size_t));
+        return 1;
+    }
+#endif
     radix_argsort_word(keys, n, &src, &dst);
     if (src != indices) memcpy(indices, src, n * sizeof(size_t));
     return 1;
@@ -496,11 +588,374 @@ int monotonic_order_lexargsort_u64(const unsigned long long *raw_words,
     for (size_t i = 0u; i < n; ++i) indices[i] = i;
     size_t *src = indices;
     size_t *dst = workspace;
+#ifdef _OPENMP
+    const int threads = radix_parallel_threads(n);
+#endif
     for (size_t word = n_words; word-- > 0u;) {
+#ifdef _OPENMP
+        if (threads != 0) {
+            radix_argsort_word_parallel(words + word * n, n, &src, &dst, threads);
+            continue;
+        }
+#endif
         radix_argsort_word(words + word * n, n, &src, &dst);
     }
     if (src != indices) memcpy(indices, src, n * sizeof(size_t));
     return 1;
+}
+
+int monotonic_order_select_lex_u64(const unsigned long long *raw_words,
+                               size_t n_words, size_t n, size_t rank,
+                               size_t *index, size_t *workspace) {
+    const uint64_t *words = (const uint64_t *)raw_words;
+    if (words == NULL || n_words == 0u || n == 0u || rank >= n ||
+        index == NULL || workspace == NULL || n_words > SIZE_MAX / n) return 0;
+
+    for (size_t i = 0u; i < n; ++i) workspace[i] = i;
+    size_t candidates = n;
+    size_t selected_rank = rank;
+    size_t counts[RADIX_SIZE];
+
+    /* Select from the most-significant word and digit downwards. Filtering is
+       stable, so a final tie is resolved by original input position. */
+    for (size_t word = 0u; word < n_words; ++word) {
+        const uint64_t *keys = words + word * n;
+        for (unsigned pass = RADIX_PASSES; pass-- > 0u;) {
+            const unsigned shift = pass * RADIX_BITS;
+            const size_t buckets = pass == RADIX_PASSES - 1u
+                                     ? ((size_t)1u << (64u - shift)) : RADIX_SIZE;
+            const uint64_t mask = (uint64_t)(buckets - 1u);
+            memset(counts, 0, buckets * sizeof(size_t));
+            for (size_t i = 0u; i < candidates; ++i) {
+                ++counts[(keys[workspace[i]] >> shift) & mask];
+            }
+            size_t bucket = 0u;
+            while (bucket < buckets && selected_rank >= counts[bucket]) {
+                selected_rank -= counts[bucket];
+                ++bucket;
+            }
+            if (bucket == buckets) return 0;
+            size_t written = 0u;
+            for (size_t i = 0u; i < candidates; ++i) {
+                const size_t candidate = workspace[i];
+                if (((keys[candidate] >> shift) & mask) == bucket) {
+                    workspace[written++] = candidate;
+                }
+            }
+            candidates = written;
+        }
+    }
+    if (selected_rank >= candidates) return 0;
+    *index = workspace[selected_rank];
+    return 1;
+}
+
+static int compare_lex_index(const uint64_t *words, size_t n_words, size_t n,
+                             size_t lhs, size_t rhs) {
+    for (size_t word = 0u; word < n_words; ++word) {
+        const uint64_t a = words[word * n + lhs];
+        const uint64_t b = words[word * n + rhs];
+        if (a < b) return -1;
+        if (a > b) return 1;
+    }
+    return 0;
+}
+
+int monotonic_order_minmax_lex_u64(const unsigned long long *raw_words,
+                               size_t n_words, size_t n,
+                               size_t *min_index, size_t *max_index) {
+    const uint64_t *words = (const uint64_t *)raw_words;
+    if (words == NULL || n_words == 0u || n == 0u || min_index == NULL ||
+        max_index == NULL || min_index == max_index || n_words > SIZE_MAX / n) return 0;
+    size_t minimum = 0u;
+    size_t maximum = 0u;
+    for (size_t i = 1u; i < n; ++i) {
+        if (compare_lex_index(words, n_words, n, i, minimum) < 0) minimum = i;
+        if (compare_lex_index(words, n_words, n, i, maximum) >= 0) maximum = i;
+    }
+    *min_index = minimum;
+    *max_index = maximum;
+    return 1;
+}
+
+int monotonic_order_bottom_k_lex_u64(const unsigned long long *raw_words,
+                                 size_t n_words, size_t n, size_t k,
+                                 size_t *indices, size_t *workspace) {
+    const uint64_t *words = (const uint64_t *)raw_words;
+    if (n_words == 0u || k > n || (n != 0u && words == NULL) ||
+        (k != 0u && (indices == NULL || workspace == NULL || indices == workspace)) ||
+        (n != 0u && n_words > SIZE_MAX / n)) return 0;
+    if (k == 0u) return 1;
+
+    size_t threshold;
+    if (!monotonic_order_select_lex_u64(raw_words, n_words, n, k - 1u,
+                                     &threshold, workspace)) return 0;
+
+    size_t less = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        if (compare_lex_index(words, n_words, n, i, threshold) < 0) ++less;
+    }
+    if (less > k) return 0;
+    size_t equal_needed = k - less;
+    size_t written = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const int comparison = compare_lex_index(words, n_words, n, i, threshold);
+        if (comparison < 0) {
+            indices[written++] = i;
+        } else if (comparison == 0 && equal_needed != 0u) {
+            indices[written++] = i;
+            --equal_needed;
+        }
+    }
+    if (written != k) return 0;
+
+    size_t *src = indices;
+    size_t *dst = workspace;
+    for (size_t word = n_words; word-- > 0u;) {
+        radix_argsort_word(words + word * n, k, &src, &dst);
+    }
+    if (src != indices) memcpy(indices, src, k * sizeof(size_t));
+    return 1;
+}
+
+static inline uint64_t scalar_numeric_key(const void *raw_keys, size_t index,
+                                          int is_signed, int descending) {
+    uint64_t key;
+    if (is_signed) {
+        const int64_t value = ((const int64_t *)raw_keys)[index];
+        key = ((uint64_t)value) ^ UINT64_C(0x8000000000000000);
+    } else {
+        key = ((const uint64_t *)raw_keys)[index];
+    }
+    return descending ? ~key : key;
+}
+
+static int select_scalar_numeric(const void *keys, size_t n, size_t rank,
+                                 int is_signed, int descending,
+                                 size_t *index, size_t *workspace) {
+    if (keys == NULL || n == 0u || rank >= n || index == NULL || workspace == NULL) return 0;
+    for (size_t i = 0u; i < n; ++i) workspace[i] = i;
+    size_t candidates = n;
+    size_t selected_rank = rank;
+    size_t counts[RADIX_SIZE];
+    for (unsigned pass = RADIX_PASSES; pass-- > 0u;) {
+        const unsigned shift = pass * RADIX_BITS;
+        const size_t buckets = pass == RADIX_PASSES - 1u
+                                 ? ((size_t)1u << (64u - shift)) : RADIX_SIZE;
+        const uint64_t mask = (uint64_t)(buckets - 1u);
+        memset(counts, 0, buckets * sizeof(size_t));
+        for (size_t i = 0u; i < candidates; ++i) {
+            const uint64_t key = scalar_numeric_key(keys, workspace[i], is_signed, descending);
+            ++counts[(key >> shift) & mask];
+        }
+        size_t bucket = 0u;
+        while (bucket < buckets && selected_rank >= counts[bucket]) {
+            selected_rank -= counts[bucket];
+            ++bucket;
+        }
+        if (bucket == buckets) return 0;
+        size_t written = 0u;
+        for (size_t i = 0u; i < candidates; ++i) {
+            const size_t candidate = workspace[i];
+            const uint64_t key = scalar_numeric_key(keys, candidate, is_signed, descending);
+            if (((key >> shift) & mask) == bucket) workspace[written++] = candidate;
+        }
+        candidates = written;
+    }
+    if (selected_rank >= candidates) return 0;
+    *index = workspace[selected_rank];
+    return 1;
+}
+
+int monotonic_order_select_u64(const unsigned long long *keys, size_t n, size_t rank,
+                           int descending, size_t *index, size_t *workspace) {
+    return select_scalar_numeric(keys, n, rank, 0, descending != 0, index, workspace);
+}
+
+int monotonic_order_select_i64(const long long *keys, size_t n, size_t rank,
+                           int descending, size_t *index, size_t *workspace) {
+    return select_scalar_numeric(keys, n, rank, 1, descending != 0, index, workspace);
+}
+
+int monotonic_order_minmax_u64(const unsigned long long *keys, size_t n, int descending,
+                           size_t *min_index, size_t *max_index) {
+    if (keys == NULL || n == 0u || min_index == NULL || max_index == NULL ||
+        min_index == max_index) return 0;
+    size_t minimum = 0u, maximum = 0u;
+    uint64_t min_value = (uint64_t)keys[0], max_value = min_value;
+    for (size_t i = 1u; i < n; ++i) {
+        const uint64_t value = (uint64_t)keys[i];
+        if ((!descending && value < min_value) || (descending && value > min_value)) {
+            min_value = value; minimum = i;
+        }
+        if ((!descending && value >= max_value) || (descending && value <= max_value)) {
+            max_value = value; maximum = i;
+        }
+    }
+    *min_index = minimum;
+    *max_index = maximum;
+    return 1;
+}
+
+int monotonic_order_minmax_i64(const long long *keys, size_t n, int descending,
+                           size_t *min_index, size_t *max_index) {
+    if (keys == NULL || n == 0u || min_index == NULL || max_index == NULL ||
+        min_index == max_index) return 0;
+    size_t minimum = 0u, maximum = 0u;
+    int64_t min_value = (int64_t)keys[0], max_value = min_value;
+    for (size_t i = 1u; i < n; ++i) {
+        const int64_t value = (int64_t)keys[i];
+        if ((!descending && value < min_value) || (descending && value > min_value)) {
+            min_value = value; minimum = i;
+        }
+        if ((!descending && value >= max_value) || (descending && value <= max_value)) {
+            max_value = value; maximum = i;
+        }
+    }
+    *min_index = minimum;
+    *max_index = maximum;
+    return 1;
+}
+
+static int try_select_pivot_keys(const uint64_t *encoded, size_t n, uint64_t pivot,
+                                 size_t rank, int descending, int nan_last,
+                                 size_t *index) {
+    if (encoded == NULL || n == 0u || rank >= n || index == NULL) return 0;
+    size_t better = 0u;
+    size_t equal = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t key = encoded[i];
+        if (key == pivot) {
+            ++equal;
+        } else if ((!descending && key < pivot) ||
+                   (descending && key > pivot && !(nan_last && key == UINT64_MAX))) {
+            ++better;
+        }
+    }
+    if (rank < better || rank >= better + equal) return 0;
+    size_t offset = rank - better;
+    for (size_t i = 0u; i < n; ++i) {
+        if (encoded[i] == pivot) {
+            if (offset == 0u) { *index = i; return 1; }
+            --offset;
+        }
+    }
+    return 0;
+}
+
+int monotonic_order_try_select_u64(const unsigned long long *raw_keys, size_t n,
+                               unsigned long long raw_pivot, size_t rank,
+                               int descending, size_t *index) {
+    return try_select_pivot_keys((const uint64_t *)raw_keys, n, (uint64_t)raw_pivot,
+                                 rank, descending != 0, 0, index);
+}
+
+int monotonic_order_try_select_i64(const long long *raw_keys, size_t n,
+                               long long raw_pivot, size_t rank,
+                               int descending, size_t *index) {
+    if (raw_keys == NULL || n == 0u || rank >= n || index == NULL) return 0;
+    const uint64_t pivot = ((uint64_t)(int64_t)raw_pivot) ^ UINT64_C(0x8000000000000000);
+    size_t better = 0u, equal = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t key = ((uint64_t)(int64_t)raw_keys[i]) ^ UINT64_C(0x8000000000000000);
+        if (key == pivot) ++equal;
+        else if ((!descending && key < pivot) || (descending && key > pivot)) ++better;
+    }
+    if (rank < better || rank >= better + equal) return 0;
+    size_t offset = rank - better;
+    for (size_t i = 0u; i < n; ++i) {
+        if ((int64_t)raw_keys[i] == (int64_t)raw_pivot) {
+            if (offset == 0u) { *index = i; return 1; }
+            --offset;
+        }
+    }
+    return 0;
+}
+
+int monotonic_order_try_select_f64(const double *values, size_t n, double pivot_value,
+                               size_t rank, int descending, size_t *index) {
+    if (values == NULL || n == 0u || rank >= n || index == NULL || isnan(pivot_value)) return 0;
+    const uint64_t pivot = order_key_u64(pivot_value);
+    size_t better = 0u, equal = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t key = order_key_u64(values[i]);
+        if (key == pivot) ++equal;
+        else if ((!descending && key < pivot) ||
+                 (descending && key > pivot && key != UINT64_MAX)) ++better;
+    }
+    if (rank < better || rank >= better + equal) return 0;
+    size_t offset = rank - better;
+    for (size_t i = 0u; i < n; ++i) {
+        if (order_key_u64(values[i]) == pivot) {
+            if (offset == 0u) { *index = i; return 1; }
+            --offset;
+        }
+    }
+    return 0;
+}
+
+static int select_float_candidates(const double *values, size_t candidates, size_t rank,
+                                   int descending, size_t *workspace, size_t *index) {
+    size_t selected_rank = rank;
+    size_t counts[RADIX_SIZE];
+    for (unsigned pass = RADIX_PASSES; pass-- > 0u;) {
+        const unsigned shift = pass * RADIX_BITS;
+        const size_t buckets = pass == RADIX_PASSES - 1u
+                                 ? ((size_t)1u << (64u - shift)) : RADIX_SIZE;
+        const uint64_t mask = (uint64_t)(buckets - 1u);
+        memset(counts, 0, buckets * sizeof(size_t));
+        for (size_t i = 0u; i < candidates; ++i) {
+            uint64_t key = order_key_u64(values[workspace[i]]);
+            if (descending) key = ~key;
+            ++counts[(key >> shift) & mask];
+        }
+        size_t bucket = 0u;
+        while (bucket < buckets && selected_rank >= counts[bucket]) {
+            selected_rank -= counts[bucket];
+            ++bucket;
+        }
+        if (bucket == buckets) return 0;
+        size_t written = 0u;
+        for (size_t i = 0u; i < candidates; ++i) {
+            const size_t candidate = workspace[i];
+            uint64_t key = order_key_u64(values[candidate]);
+            if (descending) key = ~key;
+            if (((key >> shift) & mask) == bucket) workspace[written++] = candidate;
+        }
+        candidates = written;
+    }
+    if (selected_rank >= candidates) return 0;
+    *index = workspace[selected_rank];
+    return 1;
+}
+
+int monotonic_order_try_select_range_f64(const double *values, size_t n,
+                                     double lower_value, double upper_value,
+                                     size_t rank, int descending,
+                                     size_t *index, size_t *before,
+                                     size_t *candidate_count, size_t *workspace) {
+    if (values == NULL || n == 0u || rank >= n || index == NULL || before == NULL ||
+        candidate_count == NULL || workspace == NULL || !isfinite(lower_value) ||
+        !isfinite(upper_value)) return 0;
+    const uint64_t lower = order_key_u64(lower_value);
+    const uint64_t upper = order_key_u64(upper_value);
+    if (lower > upper) return 0;
+    size_t preceding = 0u;
+    size_t candidates = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t key = order_key_u64(values[i]);
+        if ((!descending && key < lower) ||
+            (descending && key > upper && key != UINT64_MAX)) {
+            ++preceding;
+        } else if (key >= lower && key <= upper) {
+            workspace[candidates++] = i;
+        }
+    }
+    *before = preceding;
+    *candidate_count = candidates;
+    if (rank < preceding || rank >= preceding + candidates) return 0;
+    return select_float_candidates(values, candidates, rank - preceding,
+                                   descending != 0, workspace, index);
 }
 
 typedef struct ByteSegment {

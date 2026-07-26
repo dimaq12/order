@@ -20,3 +20,39 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install ".[test]"
       - run: python -m pytest
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install numpy
+      # C-level ASAN/UBSAN over the standalone native API (test_core.c).
+      - run: make asan
+      # ASAN/UBSAN-instrumented Python extension, run under the real
+      # unittest suite via LD_PRELOAD -- exercises the same code path
+      # Python calls into, not just the standalone C harness above.
+      - run: make asan-python PYTHON=python
+      # Same, but with OpenMP actually compiled in, so the parallel radix
+      # passes run for real instead of silently falling back to their
+      # serial path -- catches the class of bug where the default build
+      # (asan-python, above) can never even exercise this code.
+      - run: make asan-python-openmp PYTHON=python
+
+  test-openmp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install ".[test]"
+      # gcc on Linux always has libgomp; this is the one job that actually
+      # exercises the OpenMP-parallel radix passes through the real Python
+      # extension (the default `test` job above intentionally builds
+      # without OpenMP, matching what `pip install .` ships by default).
+      - run: make test-openmp PYTHON=python

@@ -18,6 +18,7 @@ from . import _native
 _LIB = ct.CDLL(_native.__file__)
 _F64_1D = ndpointer(dtype=np.float64, ndim=1, flags=("C_CONTIGUOUS", "ALIGNED"))
 _U64_1D = ndpointer(dtype=np.uint64, ndim=1, flags=("C_CONTIGUOUS", "ALIGNED"))
+_I64_1D = ndpointer(dtype=np.int64, ndim=1, flags=("C_CONTIGUOUS", "ALIGNED"))
 _U8_1D = ndpointer(dtype=np.uint8, ndim=1, flags=("C_CONTIGUOUS", "ALIGNED"))
 _UINTP_1D = ndpointer(dtype=np.uintp, ndim=1, flags=("C_CONTIGUOUS", "ALIGNED"))
 
@@ -53,6 +54,49 @@ _LIB.monotonic_order_lexargsort_u64.argtypes = [
     _U64_1D, ct.c_size_t, ct.c_size_t, _UINTP_1D, _UINTP_1D,
 ]
 _LIB.monotonic_order_lexargsort_u64.restype = ct.c_int
+_LIB.monotonic_order_select_lex_u64.argtypes = [
+    _U64_1D, ct.c_size_t, ct.c_size_t, ct.c_size_t,
+    ct.POINTER(ct.c_size_t), _UINTP_1D,
+]
+_LIB.monotonic_order_select_lex_u64.restype = ct.c_int
+_LIB.monotonic_order_minmax_lex_u64.argtypes = [
+    _U64_1D, ct.c_size_t, ct.c_size_t,
+    ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t),
+]
+_LIB.monotonic_order_minmax_lex_u64.restype = ct.c_int
+_LIB.monotonic_order_bottom_k_lex_u64.argtypes = [
+    _U64_1D, ct.c_size_t, ct.c_size_t, ct.c_size_t, _UINTP_1D, _UINTP_1D,
+]
+_LIB.monotonic_order_bottom_k_lex_u64.restype = ct.c_int
+for _name, _key_type in (("u64", _U64_1D), ("i64", _I64_1D)):
+    _select = getattr(_LIB, f"monotonic_order_select_{_name}")
+    _select.argtypes = [
+        _key_type, ct.c_size_t, ct.c_size_t, ct.c_int,
+        ct.POINTER(ct.c_size_t), _UINTP_1D,
+    ]
+    _select.restype = ct.c_int
+    _minmax = getattr(_LIB, f"monotonic_order_minmax_{_name}")
+    _minmax.argtypes = [
+        _key_type, ct.c_size_t, ct.c_int,
+        ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t),
+    ]
+    _minmax.restype = ct.c_int
+for _name, _key_type, _pivot_type in (
+        ("u64", _U64_1D, ct.c_ulonglong),
+        ("i64", _I64_1D, ct.c_longlong),
+        ("f64", _F64_1D, ct.c_double)):
+    _probe = getattr(_LIB, f"monotonic_order_try_select_{_name}")
+    _probe.argtypes = [
+        _key_type, ct.c_size_t, _pivot_type, ct.c_size_t, ct.c_int,
+        ct.POINTER(ct.c_size_t),
+    ]
+    _probe.restype = ct.c_int
+_LIB.monotonic_order_try_select_range_f64.argtypes = [
+    _F64_1D, ct.c_size_t, ct.c_double, ct.c_double, ct.c_size_t, ct.c_int,
+    ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t),
+    _UINTP_1D,
+]
+_LIB.monotonic_order_try_select_range_f64.restype = ct.c_int
 _LIB.monotonic_order_argsort_bytes.argtypes = [
     _U8_1D, ct.c_size_t, _UINTP_1D, ct.c_size_t, ct.c_int, _UINTP_1D, _UINTP_1D,
 ]
@@ -149,39 +193,197 @@ def _field_words(keys: object, *, descending: bool, nulls: str) -> list[np.ndarr
                     "timedelta64, or UUID")
 
 
-def _native_lexargsort(words: list[np.ndarray]) -> np.ndarray:
+def _native_lexargsort_into(words: list[np.ndarray], indices: np.ndarray,
+                            workspace: np.ndarray) -> None:
     if not words:
         raise ValueError("at least one encoded key word is required")
     size = words[0].size
     if any(word.size != size for word in words):
         raise ValueError("all key fields must have equal length")
-    indices = np.empty(size, dtype=np.uintp)
+    if (indices.dtype != np.dtype(np.uintp) or workspace.dtype != np.dtype(np.uintp) or
+            indices.ndim != 1 or workspace.ndim != 1 or
+            indices.size < size or workspace.size < size or
+            not indices.flags.c_contiguous or not workspace.flags.c_contiguous or
+            np.shares_memory(indices, workspace)):
+        raise ValueError("indices and workspace must be distinct contiguous uintp buffers")
     if size == 0:
-        return indices
-    workspace = np.empty_like(indices)
+        return
+    output = indices[:size]
+    scratch = workspace[:size]
     if len(words) == 1:
         key = np.ascontiguousarray(words[0], dtype=np.uint64)
-        if not _LIB.monotonic_order_argsort_u64(key, size, indices, workspace):
+        if not _LIB.monotonic_order_argsort_u64(key, size, output, scratch):
             raise RuntimeError("native radix argsort failed")
-        return indices
+        return
     matrix = np.ascontiguousarray(np.vstack(words), dtype=np.uint64)
     flat = matrix.ravel()
-    if not _LIB.monotonic_order_lexargsort_u64(flat, len(words), size, indices, workspace):
+    if not _LIB.monotonic_order_lexargsort_u64(flat, len(words), size, output, scratch):
         raise RuntimeError("native radix lexargsort failed")
+
+
+def _flat_word_buffer(words: list[np.ndarray]) -> tuple[np.ndarray, int, int]:
+    if not words:
+        raise ValueError("at least one encoded key word is required")
+    size = words[0].size
+    if any(word.size != size for word in words):
+        raise ValueError("all key fields must have equal length")
+    if len(words) == 1:
+        return np.ascontiguousarray(words[0], dtype=np.uint64), 1, size
+    matrix = np.ascontiguousarray(np.vstack(words), dtype=np.uint64)
+    return matrix.ravel(), len(words), size
+
+
+def _native_select_lex(words: list[np.ndarray], rank: int,
+                       workspace: np.ndarray) -> int:
+    flat, word_count, size = _flat_word_buffer(words)
+    selected_rank = operator.index(rank)
+    if selected_rank < 0:
+        selected_rank += size
+    if selected_rank < 0 or selected_rank >= size:
+        raise IndexError("order-statistic rank is out of range")
+    if (workspace.dtype != np.dtype(np.uintp) or workspace.ndim != 1 or
+            workspace.size < size or not workspace.flags.c_contiguous):
+        raise ValueError("workspace must be a contiguous uintp buffer")
+    selected = ct.c_size_t()
+    if not _LIB.monotonic_order_select_lex_u64(
+            flat, word_count, size, selected_rank, ct.byref(selected), workspace[:size]):
+        raise RuntimeError("native radix select failed")
+    return int(selected.value)
+
+
+def _native_minmax_lex(words: list[np.ndarray]) -> tuple[int, int]:
+    flat, word_count, size = _flat_word_buffer(words)
+    if size == 0:
+        raise ValueError("minmax requires at least one key")
+    minimum = ct.c_size_t()
+    maximum = ct.c_size_t()
+    if not _LIB.monotonic_order_minmax_lex_u64(
+            flat, word_count, size, ct.byref(minimum), ct.byref(maximum)):
+        raise RuntimeError("native lexicographic minmax failed")
+    return int(minimum.value), int(maximum.value)
+
+
+def _native_bottom_k_lex(words: list[np.ndarray], k: int,
+                         workspace: np.ndarray) -> np.ndarray:
+    flat, word_count, size = _flat_word_buffer(words)
+    count = operator.index(k)
+    if count < 0 or count > size:
+        raise ValueError("k must lie between zero and the key count")
+    indices = np.empty(count, dtype=np.uintp)
+    if count == 0:
+        return indices
+    if (workspace.dtype != np.dtype(np.uintp) or workspace.ndim != 1 or
+            workspace.size < size or not workspace.flags.c_contiguous or
+            np.shares_memory(indices, workspace)):
+        raise ValueError("workspace must be a distinct contiguous uintp buffer")
+    if not _LIB.monotonic_order_bottom_k_lex_u64(
+            flat, word_count, size, count, indices, workspace[:size]):
+        raise RuntimeError("native stable bottom-k failed")
     return indices
 
 
-def radix_argsort(keys: object, *, descending: bool = False,
-                  nulls: str = "last") -> np.ndarray:
-    """Return a stable permutation for a supported monotonic key field."""
-    values = np.asarray(keys)
-    if values.ndim == 1 and values.dtype.kind in "SU":
-        return radix_string_argsort(values, descending=descending, nulls=nulls)
-    if values.ndim == 1 and values.dtype.kind == "O":
-        present = next((value for value in values if value is not None), None)
-        if isinstance(present, (str, bytes, np.str_, np.bytes_)):
-            return radix_string_argsort(values, descending=descending, nulls=nulls)
-    return _native_lexargsort(_field_words(keys, descending=bool(descending), nulls=nulls))
+def _native_select_scalar(keys: np.ndarray, rank: int, descending: bool,
+                          workspace: np.ndarray) -> int:
+    values = np.ascontiguousarray(keys)
+    if values.dtype not in (np.dtype(np.uint64), np.dtype(np.int64)):
+        raise TypeError("fused scalar select requires uint64 or int64 keys")
+    size = values.size
+    selected_rank = operator.index(rank)
+    if selected_rank < 0:
+        selected_rank += size
+    if selected_rank < 0 or selected_rank >= size:
+        raise IndexError("order-statistic rank is out of range")
+    if (workspace.dtype != np.dtype(np.uintp) or workspace.ndim != 1 or
+            workspace.size < size or not workspace.flags.c_contiguous):
+        raise ValueError("workspace must be a contiguous uintp buffer")
+    selected = ct.c_size_t()
+    suffix = "u64" if values.dtype == np.dtype(np.uint64) else "i64"
+    function = getattr(_LIB, f"monotonic_order_select_{suffix}")
+    if not function(values, size, selected_rank, int(bool(descending)),
+                    ct.byref(selected), workspace[:size]):
+        raise RuntimeError("native fused scalar select failed")
+    return int(selected.value)
+
+
+def _native_minmax_scalar(keys: np.ndarray, descending: bool) -> tuple[int, int]:
+    values = np.ascontiguousarray(keys)
+    if values.dtype not in (np.dtype(np.uint64), np.dtype(np.int64)):
+        raise TypeError("fused scalar minmax requires uint64 or int64 keys")
+    if values.size == 0:
+        raise ValueError("minmax requires at least one key")
+    minimum = ct.c_size_t()
+    maximum = ct.c_size_t()
+    suffix = "u64" if values.dtype == np.dtype(np.uint64) else "i64"
+    function = getattr(_LIB, f"monotonic_order_minmax_{suffix}")
+    if not function(values, values.size, int(bool(descending)),
+                    ct.byref(minimum), ct.byref(maximum)):
+        raise RuntimeError("native fused scalar minmax failed")
+    return int(minimum.value), int(maximum.value)
+
+
+def _native_try_select_scalar(keys: np.ndarray, pivot: object, rank: int,
+                              descending: bool) -> int | None:
+    values = np.ascontiguousarray(keys)
+    suffix = {np.dtype(np.uint64): "u64", np.dtype(np.int64): "i64",
+              np.dtype(np.float64): "f64"}.get(values.dtype)
+    if suffix is None:
+        raise TypeError("fitted pivot probe requires uint64, int64, or float64 keys")
+    if values.size == 0 or rank < 0 or rank >= values.size:
+        raise IndexError("order-statistic rank is out of range")
+    if suffix == "u64":
+        converted = operator.index(pivot)
+        if converted < 0 or converted > np.iinfo(np.uint64).max:
+            return None
+    elif suffix == "i64":
+        converted = operator.index(pivot)
+        if converted < np.iinfo(np.int64).min or converted > np.iinfo(np.int64).max:
+            return None
+    else:
+        converted = float(pivot)
+        if np.isnan(converted):
+            return None
+    selected = ct.c_size_t()
+    function = getattr(_LIB, f"monotonic_order_try_select_{suffix}")
+    if not function(values, values.size, converted, rank, int(bool(descending)),
+                    ct.byref(selected)):
+        return None
+    return int(selected.value)
+
+
+def _native_try_select_range_f64(keys: np.ndarray, lower: float, upper: float,
+                                 rank: int, descending: bool,
+                                 workspace: np.ndarray) -> tuple[int | None, int, int]:
+    values = np.ascontiguousarray(keys, dtype=np.float64)
+    if values.ndim != 1 or rank < 0 or rank >= values.size:
+        raise IndexError("order-statistic rank is out of range")
+    if (workspace.dtype != np.dtype(np.uintp) or workspace.ndim != 1 or
+            workspace.size < values.size or not workspace.flags.c_contiguous):
+        raise ValueError("workspace must be a contiguous uintp buffer")
+    selected = ct.c_size_t()
+    before = ct.c_size_t()
+    candidates = ct.c_size_t()
+    hit = _LIB.monotonic_order_try_select_range_f64(
+        values, values.size, float(lower), float(upper), rank, int(bool(descending)),
+        ct.byref(selected), ct.byref(before), ct.byref(candidates), workspace[:values.size],
+    )
+    return (int(selected.value) if hit else None,
+            int(before.value), int(candidates.value))
+
+
+def _native_float_sort_into(values: np.ndarray, out: np.ndarray,
+                            workspace: np.ndarray) -> None:
+    size = values.size
+    if (values.dtype != np.dtype(np.float64) or out.dtype != np.dtype(np.float64) or
+            workspace.dtype != np.dtype(np.float64) or values.ndim != 1 or
+            out.ndim != 1 or workspace.ndim != 1 or out.size < size or
+            workspace.size < size or not values.flags.c_contiguous or
+            not out.flags.c_contiguous or not workspace.flags.c_contiguous or
+            np.shares_memory(values, out) or np.shares_memory(values, workspace) or
+            np.shares_memory(out, workspace)):
+        raise ValueError("float sort requires three distinct contiguous float64 buffers")
+    if size and not _LIB.monotonic_order_sort(values, size, out[:size], workspace[:size]):
+        raise RuntimeError("exact radix sort failed")
+
 
 
 def radix_string_argsort(values: object, *, encoding: str = "utf-8",
@@ -376,7 +578,8 @@ def morton_argsort(points: object, *, bounds: object, bits: int | None = None,
                    clip: bool = False, descending: bool = False) -> np.ndarray:
     """Stable argsort by a quantized Morton spatial-curve key."""
     encoded = morton_encode(points, bounds=bounds, bits=bits, clip=clip)
-    return radix_argsort(encoded.keys, descending=descending)
+    from ._engine import order
+    return order.argsort(encoded.keys, descending=descending)
 
 
 def _hilbert_2d_keys(quantized: np.ndarray, bits: int) -> np.ndarray:
@@ -429,7 +632,8 @@ def hilbert_argsort(points: object, *, bounds: object, bits: int = 32,
                     clip: bool = False, descending: bool = False) -> np.ndarray:
     """Stable argsort by a quantized Hilbert 2D curve key."""
     encoded = hilbert_encode(points, bounds=bounds, bits=bits, clip=clip)
-    return radix_argsort(encoded.keys, descending=descending)
+    from ._engine import order
+    return order.argsort(encoded.keys, descending=descending)
 
 
 def _field_options(option: object, count: int, name: str) -> list[object]:
@@ -439,23 +643,6 @@ def _field_options(option: object, count: int, name: str) -> list[object]:
     if len(result) != count:
         raise ValueError(f"{name} must have one entry per key field")
     return result
-
-
-def radix_lexargsort(*key_fields: object, descending: object = False,
-                     nulls: object = "last") -> np.ndarray:
-    """Stable lexicographic argsort; fields are most-significant first."""
-    if not key_fields:
-        raise ValueError("provide at least one key field")
-    directions = _field_options(descending, len(key_fields), "descending")
-    null_policies = _field_options(nulls, len(key_fields), "nulls")
-    words: list[np.ndarray] = []
-    for field, reverse, null_policy in zip(key_fields, directions, null_policies):
-        if not isinstance(reverse, (bool, np.bool_)):
-            raise TypeError("descending entries must be bool")
-        if not isinstance(null_policy, str):
-            raise TypeError("nulls entries must be strings")
-        words.extend(_field_words(field, descending=bool(reverse), nulls=null_policy))
-    return _native_lexargsort(words)
 
 
 def apply_order(payload: object, permutation: object, *, axis: int = 0):
@@ -492,30 +679,20 @@ def apply_order(payload: object, permutation: object, *, axis: int = 0):
     return [payload[int(i)] for i in index]  # type: ignore[index]
 
 
-def order_by(payload: object, *, keys: object | None = None, key=None,
-             descending: bool = False, nulls: str = "last", axis: int = 0):
-    """Stably order arbitrary payloads by a materialized monotonic key."""
-    if (keys is None) == (key is None):
-        raise ValueError("provide exactly one of keys= or key=")
-    if key is not None:
-        if axis != 0:
-            raise ValueError("key callable is supported only for sequence axis 0")
-        materialized = [key(value) for value in payload]  # type: ignore[union-attr]
-        if materialized and isinstance(materialized[0], tuple):
-            width = len(materialized[0])
-            if any(not isinstance(item, tuple) or len(item) != width for item in materialized):
-                raise TypeError("all composite keys must be tuples of equal length")
-            fields = [np.asarray([item[column] for item in materialized])
-                      for column in range(width)]
-            permutation = radix_lexargsort(*fields, descending=descending, nulls=nulls)
-            return apply_order(payload, permutation, axis=axis)
-        keys = np.asarray(materialized)
-    permutation = radix_argsort(keys, descending=descending, nulls=nulls)
-    return apply_order(payload, permutation, axis=axis)
-
 
 def _array(values: ArrayInput) -> np.ndarray:
     return np.ascontiguousarray(values, dtype=np.float64).ravel()
+
+
+def _engine_sorted(values: ArrayInput) -> np.ndarray:
+    """Exact stable float64 sort via the shared default Order engine.
+
+    Internal helper: MonotonicOrder.unique/exact_quantile/count_between all
+    need a sorted array and share the engine's native direct-value kernel
+    and reusable workspace rather than duplicating the sort themselves.
+    """
+    from ._engine import order
+    return order.sort(_array(values))
 
 
 class MonotonicOrder:
@@ -536,6 +713,25 @@ class MonotonicOrder:
         self._ptr = _LIB.monotonic_order_create(x, x.size, n_bins)
         if not self._ptr:
             raise ValueError("training data must contain only finite float64 values")
+        self._engine = None
+
+    @property
+    def engine(self):
+        """Return the runtime order engine bound to this reference model."""
+        if self._engine is None:
+            from ._engine import order
+            self._engine = order
+        return self._engine
+
+    def argsort(self, keys: object, *, descending: object = False,
+                nulls: object = "last") -> np.ndarray:
+        """Order keys through the engine associated with this fitted model."""
+        return self.engine.argsort(keys, descending=descending, nulls=nulls)
+
+    def index(self, payload: object, *, keys: object | None = None, key=None,
+              nulls: object = "last", axis: int = 0):
+        """Build an exact reusable index through the associated engine."""
+        return self.engine.index(payload, keys=keys, key=key, nulls=nulls, axis=axis)
 
     def _require_open(self) -> ct.c_void_p:
         ptr = getattr(self, "_ptr", None)
@@ -558,6 +754,24 @@ class MonotonicOrder:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+    def __reduce__(self):
+        # `_ptr` is a raw ctypes pointer into a native allocation owned by
+        # this specific process/object. The default pickle behavior for a
+        # ctypes.c_void_p is to serialize the pointer *value*, producing a
+        # clone that aliases the same native allocation; when both objects
+        # are eventually closed/garbage-collected, that allocation is freed
+        # twice (verified: reliably crashes the process). Refuse explicitly
+        # instead of shipping that hazard. Refit from training data (or
+        # persist ``storage_bytes``-sized derived summaries such as the
+        # quantile knots) to move a model across processes.
+        raise TypeError(
+            "MonotonicOrder holds a native handle and cannot be pickled; "
+            "the default ctypes pointer pickling would alias one native "
+            "allocation across two Python objects and double-free it. "
+            "Re-fit with MonotonicOrder(data, n_bins) in the target "
+            "process instead."
+        )
 
     def _scalar(self, name: str) -> float:
         return float(getattr(_LIB, f"monotonic_order_{name}")(self._require_open()))
@@ -604,32 +818,13 @@ class MonotonicOrder:
         return np.fromiter((self.quantile(v) for v in q), dtype=np.float64, count=q.size)
 
     @staticmethod
-    def sort(values: ArrayInput) -> np.ndarray:
-        """Exact stable float64 radix sort with numeric values before NaNs."""
-        x = _array(values)
-        if x.size == 0:
-            return x.copy()
-        out = np.empty_like(x)
-        workspace = np.empty_like(x)
-        if not _LIB.monotonic_order_sort(x, x.size, out, workspace):
-            raise RuntimeError("exact radix sort failed")
-        return out
-
-    @staticmethod
-    def sort_reverse(values: ArrayInput) -> np.ndarray:
-        out = MonotonicOrder.sort(values)
-        finite = np.count_nonzero(~np.isnan(out))
-        out[:finite] = out[:finite][::-1]
-        return out
-
-    @staticmethod
     def is_sorted(values: ArrayInput) -> bool:
         x = _array(values)
         return bool(_LIB.monotonic_order_is_sorted(x, x.size))
 
     @staticmethod
     def unique(values: ArrayInput) -> np.ndarray:
-        ordered = MonotonicOrder.sort(values)
+        ordered = _engine_sorted(values)
         if ordered.size == 0:
             return ordered
         out = np.empty_like(ordered)
@@ -637,34 +832,18 @@ class MonotonicOrder:
         return out[:n].copy()
 
     @staticmethod
-    def bottom_k(values: ArrayInput, k: int) -> np.ndarray:
-        ordered = MonotonicOrder.sort(values)
-        return ordered[: max(0, min(int(k), ordered.size))].copy()
-
-    @staticmethod
-    def top_k(values: ArrayInput, k: int) -> np.ndarray:
-        ordered = MonotonicOrder.sort(values)
-        finite = ordered[: np.count_nonzero(~np.isnan(ordered))]
-        count = max(0, min(int(k), finite.size))
-        return finite[finite.size-count:].copy() if count else finite[:0].copy()
-
-    @staticmethod
     def exact_quantile(values: ArrayInput, q: float) -> float:
-        return float(np.quantile(MonotonicOrder.sort(values), q))
+        return float(np.quantile(_engine_sorted(values), q))
 
     @staticmethod
     def count_between(values: ArrayInput, lo: float, hi: float) -> int:
         if lo > hi:
             lo, hi = hi, lo
-        ordered = MonotonicOrder.sort(values)
+        ordered = _engine_sorted(values)
         left = np.searchsorted(ordered, lo, side="left")
         right = np.searchsorted(ordered, hi, side="right")
         return int(right-left)
 
 
-sort = MonotonicOrder.sort
-sort_reverse = MonotonicOrder.sort_reverse
 is_sorted = MonotonicOrder.is_sorted
 unique = MonotonicOrder.unique
-bottom_k = MonotonicOrder.bottom_k
-top_k = MonotonicOrder.top_k

@@ -8,5 +8,5 @@ Include the affected version, operating system, Python/NumPy versions, a minimal
 reproducer and sanitizer output. Reports about ordinary correctness or
 performance problems should use the public bug-report form.
 
-Security fixes target the latest released version. Older alpha releases may be
+Security fixes target the latest released version. Older pre-1.0 releases may be
 superseded rather than patched independently.
