@@ -888,6 +888,72 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(engine.last_plan.exact)
         engine.close()
 
+    def test_order_index_unique_matches_numpy(self):
+        values = self.rng.integers(0, 40, size=500).astype(np.int64)
+        index = order.index(values)
+        self.assertTrue(np.array_equal(index.unique(), np.unique(values)))
+        floats = np.repeat(self.rng.standard_normal(37), 3)
+        self.rng.shuffle(floats)
+        float_index = order.index(floats)
+        self.assertTrue(np.array_equal(float_index.unique(), np.unique(floats)))
+        composite = order.index(list("abcab"),
+                                keys=(np.array([1, 2, 1, 2, 1], dtype=np.int64),
+                                      np.array([1, 1, 2, 2, 1], dtype=np.int64)))
+        with self.assertRaises(TypeError):
+            composite.unique()
+
+    def test_value_object_contracts_direct(self):
+        from monotonic_order import DriftReport, RunMetadata
+
+        report = DriftReport(expected_before=0.25, observed_before=0.30,
+                             expected_mass=0.5, observed_mass=0.45,
+                             score=0.10, drifted=False)
+        self.assertEqual(pickle.loads(pickle.dumps(report)), report)
+        self.assertFalse(report.drifted)
+
+        runs = order.index(np.array([2, 1, 1, 3], dtype=np.int64)).runs
+        self.assertEqual(runs.run_count, 3)
+        self.assertEqual(runs.nbytes, runs.boundaries.nbytes)
+        self.assertGreater(runs.nbytes, 0)
+
+        with Order.fit(np.arange(1000, dtype=np.float64), n_bins=10) as engine:
+            profile = engine.reference_profile
+            lower, upper, lower_q, upper_q = profile.interval(0.5, radius=1)
+            self.assertLessEqual(lower, upper)
+            self.assertLessEqual(lower_q, 0.5)
+            self.assertGreaterEqual(upper_q, 0.5)
+            self.assertLessEqual(lower, engine.model.median)
+            self.assertGreaterEqual(upper, engine.model.median)
+
+    def test_order_runtime_kernel_wrappers_direct(self):
+        from monotonic_order import OrderRuntime
+
+        runtime = OrderRuntime()
+        values = self.rng.integers(0, 50, size=2000).astype(np.int64)
+        words = order.encode(values).words
+        expected = np.argsort(values, kind="stable")
+
+        permutation, _, _ = runtime.argsort(words)
+        self.assertTrue(np.array_equal(permutation[:values.size], expected))
+        selected, _, _ = runtime.select(words, 100)
+        self.assertEqual(selected, expected[100])
+        word = np.ascontiguousarray(words[0])
+        selected, _, _ = runtime.select_scalar(word, 100, False)
+        self.assertEqual(selected, expected[100])
+        low, high = runtime.minmax(words)
+        self.assertEqual(low, expected[0])
+        self.assertEqual(high, expected[-1])
+        low, high = runtime.minmax_scalar(word, False)
+        self.assertEqual(low, expected[0])
+        self.assertEqual(high, expected[-1])
+        bottom, _, _ = runtime.bottom_k(words, 5)
+        self.assertTrue(np.array_equal(bottom, expected[:5]))
+
+        floats = self.rng.standard_normal(2000)
+        sorted_floats, _, _ = runtime.sort_float(np.ascontiguousarray(floats))
+        self.assertTrue(np.array_equal(sorted_floats[:floats.size],
+                                       np.sort(floats)))
+
     def test_apply_order_numpy_axis(self):
         payload = np.array([[30, 10, 20], [3, 1, 2]])
         permutation = order.argsort(np.array([3, 1, 2], dtype=np.int64))

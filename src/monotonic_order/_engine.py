@@ -775,6 +775,15 @@ class OrderIndex:
         indices = self.permutation[left:right]
         return _gather_subset(self.payload, indices, self.axis), right-left
 
+    def unique(self):
+        """Return the distinct key values in ascending order (exact).
+
+        Requires a single scalar key field (like :meth:`between`); use
+        :attr:`runs` directly for labelled duplicate handling on composite
+        keys.
+        """
+        return self._sorted_values()[self.runs.boundaries[:-1]].copy()
+
     def select(self, rank: int):
         """Return one exact zero-based order statistic."""
         size = len(self)

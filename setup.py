@@ -21,6 +21,12 @@ if os.environ.get("MONOTONIC_ORDER_OPENMP") == "1":
         compile_args.append("-fopenmp")
         link_args.append("-fopenmp")
 
+# Local source builds may opt into host-specific codegen: a measured ~10%
+# win on the radix kernels (EPIC_SORT_PERFORMANCE.md section 4.3). Never
+# enabled for distributed wheels — the binary would not be portable.
+if os.environ.get("MONOTONIC_ORDER_NATIVE") == "1" and sys.platform != "win32":
+    compile_args.append("-march=native")
+
 setup(
     ext_modules=[
         Extension(

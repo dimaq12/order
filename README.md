@@ -103,6 +103,14 @@ and runtime support it:
 MONOTONIC_ORDER_OPENMP=1 python -m pip install .
 ```
 
+Local source builds may additionally opt into host-specific codegen — a
+measured ~10% kernel win (`EPIC_SORT_PERFORMANCE.md` §4.3) at the cost of a
+non-portable binary, so it is never used for distributed wheels:
+
+```bash
+MONOTONIC_ORDER_NATIVE=1 python -m pip install .
+```
+
 The native loader uses CPython's stable ABI (`abi3`) targeting Python 3.9+, so
 one wheel can serve multiple CPython versions on the same platform.
 
@@ -141,7 +149,8 @@ The full engine surface, beyond what the examples below show: `Order.argsort`/
 `.quantile_partition_sort`, string/bytes/spatial method forms (`.strings`,
 `.bytes`, `.morton_argsort`, `.hilbert_argsort`), and on an index:
 `OrderIndex.ordered`/`.select`/`.median`/`.minimum`/`.maximum`/`.top_k`/
-`.bottom_k`/`.between`/`.runs`/`.inverse_permutation`/`.storage_bytes`.
+`.bottom_k`/`.between`/`.unique`/`.runs`/`.inverse_permutation`/
+`.storage_bytes`.
 Codecs: `AutoOrderCodec` (default), `MortonOrderCodec`, `HilbertOrderCodec`,
 or any `OrderCodec` subclass.
 

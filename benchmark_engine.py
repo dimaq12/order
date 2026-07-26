@@ -128,6 +128,11 @@ def section_core(rng: np.random.Generator, n: int, k: int) -> None:
     )
     print()
     print("Executed plan (last call):", engine.last_plan)
+    print(f"Retained state: OrderIndex {index.storage_bytes:,} bytes; engine "
+          f"workspace high-water {engine.runtime.stats.workspace_bytes:,} "
+          "bytes (grow-only pools). True native transient peak (per-bucket "
+          "scratch, bucket tables) is not observable from Python and is "
+          "bounded by the workspace figure plus O(2^j) tables.")
 
 
 # --------------------------------------------------------------------------

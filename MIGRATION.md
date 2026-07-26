@@ -40,7 +40,7 @@ Two groups of module-level API were deliberately kept:
 |---|---|
 | `MonotonicOrder(data, n_bins)` / `Order.fit(...)` | `Order.fit` *is* the engine-composed form of this — construct a `MonotonicOrder` directly only if you want the compact reference model with no runtime/codec machinery attached. |
 | `MonotonicOrder.is_sorted(values)` | A predicate over raw values, not a payload-ordering operation; no composition with codec/plan/index applies. |
-| `MonotonicOrder.unique(values)` | Value-level deduplication; if you need *labelled* duplicate handling (which payload rows shared an equal key), use `engine.index(payload, keys=...).runs` instead. |
+| `MonotonicOrder.unique(values)` | Zero-setup value-level deduplication for a raw float64 array. The engine-composed forms are `engine.index(...).unique()` (exact distinct keys of an indexed snapshot, any scalar key type) and `engine.index(payload, keys=...).runs` for *labelled* duplicate handling. |
 | `MonotonicOrder.count_between`/`.exact_quantile` | Zero-setup value-array queries with no engine instance required. `Order.between` is the engine-composed, payload-gathering counterpart when you also want the matching rows. |
 | `enum_keys(values, order=)` | A key-materialization helper, meant to be passed as `keys=enum_keys(...)` to any `Order` method; it was never a standalone ordering operation. |
 | `apply_order(payload, permutation, axis=)` | Generic permutation application with no engine instance required; `Order.apply` is the same function, `engine.apply(...)`. |
