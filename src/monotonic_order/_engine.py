@@ -589,6 +589,14 @@ def _snapshot_keys(keys: object) -> object:
 def _gather_subset(payload: object, indices: np.ndarray, axis: int):
     """Gather trusted index subsets without requiring a full permutation."""
     if isinstance(payload, np.ndarray):
+        if indices.dtype != np.intp:
+            # np.take before NumPy 2.1 rejects unsigned index arrays ('safe'
+            # casting). Kernel indices are uintp values < N <= INTP_MAX, so a
+            # signed reinterpretation is exact and, on contiguous input
+            # (every caller today), zero-copy.
+            indices = (indices.view(np.intp)
+                       if indices.dtype == np.uintp and indices.flags.c_contiguous
+                       else indices.astype(np.intp))
         return np.take(payload, indices, axis=axis)
     if axis != 0:
         raise ValueError("axis is supported only for NumPy arrays")

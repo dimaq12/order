@@ -1,5 +1,8 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+# packaging>=24.2 is what setuptools>=77 needs to validate the PEP 639
+# license expression; without the pin some build environments (Windows
+# cibuildwheel) expose an older packaging and the build fails at configure.
+requires = ["setuptools>=77", "packaging>=24.2", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]

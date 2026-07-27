@@ -29,7 +29,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install numpy
+      # setup-python environments no longer ship setuptools; the make targets
+      # below invoke `python setup.py build_ext` directly, outside pip's
+      # isolated build env, so the build backend must be installed by hand.
+      - run: python -m pip install numpy setuptools "packaging>=24.2"
       # C-level ASAN/UBSAN over the standalone native API (test_core.c).
       - run: make asan
       # ASAN/UBSAN-instrumented Python extension, run under the real
@@ -50,7 +53,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install ".[test]"
+      # setuptools/packaging installed by hand for the same reason as in the
+      # sanitizers job: make invokes `python setup.py build_ext` directly.
+      - run: python -m pip install ".[test]" setuptools "packaging>=24.2"
       # gcc on Linux always has libgomp; this is the one job that actually
       # exercises the OpenMP-parallel radix passes through the real Python
       # extension (the default `test` job above intentionally builds
