@@ -17,7 +17,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.21
+        # 2.23+ is required: 2.21 constrained its build environments to
+        # packaging==24.1, which conflicts with the packaging>=24.2 this
+        # project's build-system needs for the PEP 639 license expression.
+        uses: pypa/cibuildwheel@v2.23.3
         env:
           # The extension targets CPython's stable ABI (abi3, Python 3.9+),
           # so one wheel per (OS, architecture) covers every supported
