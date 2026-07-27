@@ -3,7 +3,7 @@
 All notable changes are documented here. The project follows semantic
 versioning.
 
-## Unreleased
+## 1.2.0 — 2026-07-27
 
 Compatibility fixes surfaced by the first public CI run (all five 1.0/1.1
 tag workflows were red; nothing here changes any computed result):

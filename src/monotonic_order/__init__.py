@@ -33,7 +33,7 @@ from ._engine import (
     order,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Transitional source compatibility. New code should use MonotonicOrder.
 IdealOrder = MonotonicOrder
